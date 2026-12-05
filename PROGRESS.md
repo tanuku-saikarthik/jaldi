@@ -27,6 +27,30 @@ by `python -m jaldi.cli report`). This file tracks status, not results.
   deterministic, so AUROC (~0.96 L2, ~0.99 L1) is far above what real speech will give. The gate
   passing here means little; the GPU run is the real test.
 
+## Real-speech track (branch `real-speech-track`, 2026-12-05)
+
+Added because template/TTS evidence cannot support a paper: flips come from where the templates put
+"nahi", and AUROC is unrealistically high. The new track replaces TTS with human speech and the
+scenario-schema labeller with an open-domain judge.
+
+- **Done and tested on CPU (fake ASR, synthetic audio; 24 tests pass):** dataset adapters
+  (`real/sources.py`: IndicVoices Hindi preset, SpokenWOZ, local recordings, custom HF), speaker-disjoint
+  splits, 8 kHz channel matching, prefix-ASR partials for real clips (`asr/real_partials.py`, shares
+  `prefix_partials` with the TTS track; a test shows partials ignore future audio), judge
+  (`labels/real_judge.py`: lexical cross-check + vLLM judge, complete / same|less|conflict),
+  real M1 (`eval/real_m1.py`: flip and late-flip@1/2 words, language gaps with bootstrap CIs, pause sweep),
+  judge audit export/score (kappa, conflict precision/recall), `scripts/run_real.sh`.
+- **Not run:** anything that needs a GPU, Hugging Face or a dataset: IndicVoices/SpokenWOZ loading, Whisper
+  prefix ASR on real clips, the vLLM judge, the turn detector. Expect small fixes on the first run.
+- **Unverified assumptions:** IndicVoices HF sample rate and `scenario` strings; SpokenWOZ json key names and
+  speaker ids; whether IndicVoices conversation sides are separate channels.
+- **Known weaknesses to resolve before any claim:** Hinglish tag is a transcript heuristic; English source is
+  a different domain/speaker pool (see `docs/datasets.md`); Devanagari reference vs Latin ASR output inflates
+  WER (the WER gate only drops turns above 0.6); no `real-report` yet: numbers live in
+  `results/real/m1_real.json`, `model.json`, `policy.json`, `judge_audit.json`.
+- **Gates for the real run:** final partial == full-clip transcript >= 80%; judge audit kappa and conflict
+  precision/recall reported; language-gap CI reported whatever its sign.
+
 ## Open issues
 
 1. **None of the GPU code has been executed yet**: `audio/tts.py`, `audio/assemble.py` (I/O
@@ -42,7 +66,7 @@ by `python -m jaldi.cli report`). This file tracks status, not results.
    budget (≤1.0 wasted call/turn), where the heuristic is competitive.
 6. **Turn detector**: the default is the community Smart Turn Hinglish ONNX. Compare against the
    official pipecat smart-turn release.
-7. **Real-speech test set** (~50 human-recorded turns) not collected yet.
+7. **Real-speech test set**: the real-speech track (above) replaces the TTS corpus as the evidence base; a ~50-100 turn human-recorded set is still not collected.
 8. Partial fidelity check vs a real streaming API needs a provider key. Not run.
 
 ## Next steps
