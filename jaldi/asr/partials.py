@@ -79,6 +79,41 @@ class IndicConformerASR:
         return out
 
 
+def prefix_partials(wav: np.ndarray, eot_ms: float, engine, asr_lang: str, td, step_ms: int,
+                    batch_size: int = 32, min_speech_ms: float = 300.0) -> list[dict]:
+    """One partial every `step_ms` (and one at `eot_ms`): ASR on the audio prefix [0, t].
+
+    Every field of a partial is computed from wav[:t] only. `engine(list_of_wavs, lang)` returns
+    [(text, confidence)]; `td(prefix)` returns P(turn complete) or None to skip the turn detector.
+    """
+    times, x = [], float(step_ms)
+    while x < eot_ms:
+        times.append(x)
+        x += step_ms
+    times.append(float(eot_ms))
+    prefixes = [wav[: int(tt / 1000 * SR)] for tt in times]
+    info = [silence_and_speech_ms(p, SR) for p in prefixes]
+    keep = [i for i, (_, sp) in enumerate(info) if sp >= min_speech_ms]
+    texts = {}
+    for s in range(0, len(keep), batch_size):
+        ks = keep[s:s + batch_size]
+        for i, r in zip(ks, engine([prefixes[i] for i in ks], asr_lang)):
+            texts[i] = r
+    partials = []
+    for i in keep:
+        txt, conf = texts[i]
+        if not txt:
+            continue
+        f0s, edrop = end_prosody(prefixes[i], SR)
+        partials.append({
+            "t_ms": times[i], "text": txt, "asr_conf": conf,
+            "silence_ms": info[i][0], "speech_ms": info[i][1],
+            "f0_slope": f0s, "energy_drop": edrop,
+            "turn_p": td(prefixes[i]) if td else math.nan,
+        })
+    return partials
+
+
 def audio_partials(corpus_path: str, timing_path: str, wav_dir: str, out_path: str, cfg: Config,
                    asr_by_lang: dict[str, str], use_turn_detector: bool = True,
                    batch_size: int = 32, limit: int | None = None) -> dict:
@@ -103,34 +138,9 @@ def audio_partials(corpus_path: str, timing_path: str, wav_dir: str, out_path: s
         wav, sr = sf.read(Path(wav_dir) / f"{t['id']}.wav", dtype="float32")
         assert sr == SR
         eot = tm["eot_ms"]
-        times = []
-        x = cfg.partial_step_ms
-        while x < eot:
-            times.append(float(x))
-            x += cfg.partial_step_ms
-        times.append(float(eot))
-        prefixes = [wav[: int(tt / 1000 * SR)] for tt in times]
-        info = [silence_and_speech_ms(p, SR) for p in prefixes]
-        keep = [i for i, (_, sp) in enumerate(info) if sp >= 300]
         name = asr_by_lang[t["lang"]]
-        texts = {}
-        for s in range(0, len(keep), batch_size):
-            ks = keep[s:s + batch_size]
-            res = engines[name]([prefixes[i] for i in ks], WHISPER_LANG[t["lang"]])
-            for i, r in zip(ks, res):
-                texts[i] = r
-        partials = []
-        for i in keep:
-            txt, conf = texts[i]
-            if not txt:
-                continue
-            f0s, edrop = end_prosody(prefixes[i], SR)
-            partials.append({
-                "t_ms": times[i], "text": txt, "asr_conf": conf,
-                "silence_ms": info[i][0], "speech_ms": info[i][1],
-                "f0_slope": f0s, "energy_drop": edrop,
-                "turn_p": td(prefixes[i]) if td else math.nan,
-            })
+        partials = prefix_partials(wav, eot, engines[name], WHISPER_LANG[t["lang"]], td, cfg.partial_step_ms,
+                                   batch_size)
         if not partials:
             continue
         full_text = engines[name]([wav], WHISPER_LANG[t["lang"]])[0][0]

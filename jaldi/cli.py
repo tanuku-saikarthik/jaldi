@@ -190,6 +190,65 @@ def cmd_script_check(cfg: Config, args) -> None:
     print(json.dumps(r, indent=1))
 
 
+def cmd_real_prepare(cfg: Config, args) -> None:
+    from .real import sources as S
+
+    out = str(cfg.data)
+    if args.source == "local":
+        meta = S.prepare_local(args.path, out, cfg.seed, args.channel_8k)
+    elif args.source == "spokenwoz":
+        meta = S.prepare_spokenwoz(args.path, out, args.per_lang, cfg.seed, channel_8k=args.channel_8k)
+    else:
+        meta = S.prepare_hf(args.source, out, args.per_lang, cfg.seed, tasks=args.tasks,
+                            channel_8k=args.channel_8k, lang=args.lang)
+    write_json(cfg.results / "real_manifest_meta.json", meta)
+    print(json.dumps(meta, indent=1, ensure_ascii=False))
+
+
+def cmd_real_partials(cfg: Config, args) -> None:
+    from .asr.real_partials import real_partials
+
+    asr = {"en": args.asr_en, "hi": args.asr_hi, "hinglish": args.asr_hinglish}
+    r = real_partials(str(cfg.data / "manifest.jsonl"), str(cfg.data / "wav"), str(cfg.data / "partials.jsonl"),
+                      cfg, asr, not args.no_turn_detector, limit=args.limit)
+    r["asr"] = asr
+    write_json(cfg.results / "real_partials_meta.json", r)
+    print(json.dumps(r, indent=1))
+    _gate("real stage 3 (final partial == full-clip transcript)", r["final_partial_equals_full_clip"] >= 0.8,
+          f"{r['final_partial_equals_full_clip']:.1%} (needs >= 80%)")
+
+
+def cmd_real_label(cfg: Config, args) -> None:
+    from .eval.real_m1 import real_m1
+    from .labels.real_judge import LexicalJudge, LLMJudge, build_real_labels
+
+    judge = LLMJudge(args.llm_model) if args.judge == "llm" else LexicalJudge()
+    meta = build_real_labels(str(cfg.data / "manifest.jsonl"), str(cfg.data / "partials.jsonl"),
+                             str(cfg.data / "labels.jsonl"), judge, args.max_wer)
+    write_json(cfg.results / "labels_meta.json", {**meta, "mode": "audio_real"})
+    print(json.dumps(meta, indent=1, ensure_ascii=False))
+    m1 = real_m1(read_jsonl(cfg.data / "labels.jsonl"), cfg)
+    write_json(cfg.results / "m1_real.json", m1)
+    for lang, v in m1["by_lang"].items():
+        print(f"{lang}: n={v['n_turns']} flip={v['meaning_flip_rate'][0]:.3f} "
+              f"late<=2w={v['late_flip_rate_last2_words'][0]:.3f}")
+    for lang, g in m1["gap_vs_base"].items():
+        print(f"gap {lang}-en (late<=2w): {g['late_flip_2'][0]:+.3f} CI [{g['late_flip_2'][1]:+.3f}, {g['late_flip_2'][2]:+.3f}]")
+
+
+def cmd_real_audit(cfg: Config, args) -> None:
+    from .eval.real_m1 import export_audit, score_audit
+
+    if args.score:
+        r = score_audit(args.score)
+        write_json(cfg.results / "judge_audit.json", r)
+        print(json.dumps(r, indent=1))
+    else:
+        out = args.out or str(cfg.data / "judge_audit.csv")
+        print(f"wrote {export_audit(str(cfg.data / 'labels.jsonl'), out, args.n)} rows to {out}; "
+              "fill human_relation (same|less|conflict) then run again with --score FILE")
+
+
 def cmd_all(cfg: Config, args) -> None:
     args.mode, args.extractor = "text_sim", "rule"
     for f in (cmd_corpus, cmd_partials, cmd_label, cmd_features, cmd_train, cmd_simulate, cmd_report):
@@ -201,6 +260,7 @@ def main(argv=None) -> None:
     ap = argparse.ArgumentParser(prog="jaldi")
     ap.add_argument("--config", default=None, help="JSON overriding Config fields")
     ap.add_argument("--data-dir", default=None)
+    ap.add_argument("--results-dir", default=None, help="e.g. results/real to keep the real track separate")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("corpus")
     p = sub.add_parser("tts")
@@ -231,6 +291,27 @@ def main(argv=None) -> None:
     p.add_argument("--readme", default="README.md")
     p = sub.add_parser("measure-ttr")
     p.add_argument("--llm-model", default="Qwen/Qwen2.5-7B-Instruct")
+    p = sub.add_parser("real-prepare", help="real speech -> data/manifest.jsonl + wav/")
+    p.add_argument("--source", required=True, help="indicvoices-hi | local | spokenwoz")
+    p.add_argument("--path", default=None, help="folder for --source local / spokenwoz")
+    p.add_argument("--per-lang", type=int, default=1500)
+    p.add_argument("--tasks", nargs="*", default=None, help="keep only these task_name values")
+    p.add_argument("--lang", default=None, help="force the language tag (e.g. en)")
+    p.add_argument("--channel-8k", action="store_true", help="band-limit to telephone bandwidth")
+    p = sub.add_parser("real-partials")
+    p.add_argument("--asr-en", default="whisper")
+    p.add_argument("--asr-hi", default="whisper", choices=["whisper", "indicconformer"])
+    p.add_argument("--asr-hinglish", default="whisper")
+    p.add_argument("--no-turn-detector", action="store_true")
+    p.add_argument("--limit", type=int, default=None)
+    p = sub.add_parser("real-label")
+    p.add_argument("--judge", choices=["lexical", "llm"], default="llm")
+    p.add_argument("--llm-model", default="Qwen/Qwen2.5-7B-Instruct")
+    p.add_argument("--max-wer", type=float, default=0.6)
+    p = sub.add_parser("real-audit")
+    p.add_argument("--n", type=int, default=60, help="rows per language to export")
+    p.add_argument("--out", default=None)
+    p.add_argument("--score", default=None, help="score a hand-labelled audit csv")
     p = sub.add_parser("all", help="CPU smoke run: template corpus + simulated partials + rule labels")
     p.add_argument("--readme", default="README.md")
     args = ap.parse_args(argv)
@@ -238,6 +319,8 @@ def main(argv=None) -> None:
     cfg = Config.load(args.config)
     if args.data_dir:
         cfg.data_dir = args.data_dir
+    if args.results_dir:
+        cfg.results_dir = args.results_dir
     cfg.data.mkdir(parents=True, exist_ok=True)
     cfg.save(cfg.results / "config.json")
     {
@@ -245,6 +328,8 @@ def main(argv=None) -> None:
         "partials": cmd_partials, "label": cmd_label, "features": cmd_features,
         "encoder": cmd_encoder, "train": cmd_train, "simulate": cmd_simulate,
         "report": cmd_report, "measure-ttr": cmd_measure_ttr, "all": cmd_all,
+        "real-prepare": cmd_real_prepare, "real-partials": cmd_real_partials,
+        "real-label": cmd_real_label, "real-audit": cmd_real_audit,
     }[args.cmd](cfg, args)
 
 
