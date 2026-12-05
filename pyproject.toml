@@ -30,6 +30,8 @@ gpu = [
   "onnxruntime-gpu",
   "huggingface_hub",
   "accelerate",
+  "datasets",
+  "scipy",
 ]
 labels = ["vllm"]
 demo = ["gradio>=4.0"]

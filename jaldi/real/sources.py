@@ -34,6 +34,7 @@ PRESETS = {
         "audio": "audio_filepath", "text": ["verbatim", "text", "normalized"],
         "speaker": "speaker_id", "task": "task_name", "duration": "duration", "lang": None,
     },
+    "custom-hf": {},
 }
 
 
@@ -108,6 +109,8 @@ def prepare_hf(preset: str, out_dir: str, per_lang: int, seed: int = 13, min_s: 
     from datasets import Audio, load_dataset  # noqa: PLC0415
 
     spec = {**PRESETS.get(preset, {}), **(override or {})}
+    if isinstance(spec.get("text"), str):
+        spec["text"] = [spec["text"]]
     ds = load_dataset(spec["dataset"], spec.get("config"), split=spec["split"], streaming=True)
     ds = ds.cast_column(spec["audio"], Audio(decode=False))
     rng = random.Random(seed)

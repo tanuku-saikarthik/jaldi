@@ -194,13 +194,26 @@ def cmd_real_prepare(cfg: Config, args) -> None:
     from .real import sources as S
 
     out = str(cfg.data)
+    old = read_jsonl(cfg.data / "manifest.jsonl") if args.append and (cfg.data / "manifest.jsonl").exists() else []
     if args.source == "local":
         meta = S.prepare_local(args.path, out, cfg.seed, args.channel_8k)
     elif args.source == "spokenwoz":
         meta = S.prepare_spokenwoz(args.path, out, args.per_lang, cfg.seed, channel_8k=args.channel_8k)
     else:
+        override = {k: v for k, v in {
+            "dataset": args.dataset, "config": args.config_name, "split": args.split,
+            "audio": args.audio_col, "text": args.text_col, "speaker": args.speaker_col,
+            "task": args.task_col, "duration": args.duration_col}.items() if v}
+        if args.source == "custom-hf" and not (args.dataset and args.audio_col and args.text_col
+                                               and args.speaker_col and args.split):
+            raise SystemExit("custom-hf needs --dataset --split --audio-col --text-col --speaker-col "
+                             "(a speaker id is required for speaker-disjoint splits)")
         meta = S.prepare_hf(args.source, out, args.per_lang, cfg.seed, tasks=args.tasks,
-                            channel_8k=args.channel_8k, lang=args.lang)
+                            channel_8k=args.channel_8k, lang=args.lang, override=override)
+    if old:
+        new = read_jsonl(cfg.data / "manifest.jsonl")
+        ids = {r["id"] for r in new}
+        meta = S._write_manifest([r for r in old if r["id"] not in ids] + new, out, {"appended": True})
     write_json(cfg.results / "real_manifest_meta.json", meta)
     print(json.dumps(meta, indent=1, ensure_ascii=False))
 
@@ -298,6 +311,9 @@ def main(argv=None) -> None:
     p.add_argument("--tasks", nargs="*", default=None, help="keep only these task_name values")
     p.add_argument("--lang", default=None, help="force the language tag (e.g. en)")
     p.add_argument("--channel-8k", action="store_true", help="band-limit to telephone bandwidth")
+    p.add_argument("--append", action="store_true", help="add to an existing manifest (e.g. English after Hindi)")
+    for a in ("dataset", "config-name", "split", "audio-col", "text-col", "speaker-col", "task-col", "duration-col"):
+        p.add_argument(f"--{a}", default=None, help="override / define the HF dataset columns")
     p = sub.add_parser("real-partials")
     p.add_argument("--asr-en", default="whisper")
     p.add_argument("--asr-hi", default="whisper", choices=["whisper", "indicconformer"])
