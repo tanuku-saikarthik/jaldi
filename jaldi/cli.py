@@ -377,6 +377,28 @@ def cmd_real_robust(cfg: Config, args) -> None:
     write_json(cfg.results / _tagged("judge_robustness.json", args.tag), res)
 
 
+def cmd_real_status(cfg: Config, args) -> None:
+    """What is saved so far, so day 2 can start from the files alone."""
+    from pathlib import Path as _P
+
+    def n_lines(f):
+        return sum(1 for _ in open(f, encoding="utf-8")) if _P(f).exists() else 0
+
+    rows = [("manifest (turns)", cfg.data / "manifest.jsonl"), ("whisper partials", cfg.data / "partials.jsonl"),
+            ("stable partials", cfg.data / "partials_stable.jsonl"), ("oracle partials", cfg.data / "partials_oracle.jsonl"),
+            ("completeness", cfg.data / "final_complete.jsonl"), ("labels asr", cfg.data / "labels.jsonl"),
+            ("labels stable", cfg.data / "labels_stable.jsonl"), ("labels oracle", cfg.data / "labels_oracle.jsonl"),
+            ("judge cache (all OpenAI replies)", cfg.data / "judge_cache_openai.jsonl")]
+    print("== saved data")
+    for name, f in rows:
+        print(f"  {'OK ' if _P(f).exists() else '-- '} {name:34s} {n_lines(f):>7} lines  {f}")
+    print("== saved results")
+    for f in sorted(_P(cfg.results).glob("*.json")):
+        print(f"  OK  {f.name}")
+    for f in sorted(_P(cfg.data).glob("judge_audit*.csv")):
+        print(f"  OK  audit sheet {f.name}")
+
+
 def cmd_real_summary(cfg: Config, args) -> None:
     """All headline numbers in one file: results/summary.json."""
     from pathlib import Path as _P
@@ -558,6 +580,7 @@ def main(argv=None) -> None:
     p.add_argument("--open-model", default=None)
     p.add_argument("--workers", type=int, default=8)
     p = sub.add_parser("real-summary", help="collect headline numbers into results/summary.json")
+    p = sub.add_parser("real-status", help="list what is saved (data + results)")
     p = sub.add_parser("real-label")
     p.add_argument("--judge", choices=["openai", "hf", "vllm", "lexical", "count"], default="openai",
                    help="count = dry run: number of judge calls and approx tokens, no API use")
@@ -595,6 +618,7 @@ def main(argv=None) -> None:
         "real-prepare": cmd_real_prepare, "real-partials": cmd_real_partials,
         "real-label": cmd_real_label, "real-audit": cmd_real_audit, "real-m1": cmd_real_m1, "real-stable": cmd_real_stable, "real-peek": cmd_real_peek, "real-complete": cmd_real_complete,
         "real-robust": cmd_real_robust, "real-summary": cmd_real_summary,
+        "real-status": cmd_real_status,
         "real-oracle": cmd_real_oracle,
     }[args.cmd](cfg, args)
 
