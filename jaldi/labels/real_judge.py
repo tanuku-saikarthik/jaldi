@@ -119,6 +119,9 @@ class OpenAIJudge:
         self.client = OpenAI()
         self.parse_failures, self.served_models, self.fingerprints = 0, Counter(), Counter()
         self.cache_path, self.cache = cache_path, {}
+        import threading  # noqa: PLC0415
+
+        self.lock, self.dropped_params = threading.Lock(), set()
         if cache_path:
             from pathlib import Path  # noqa: PLC0415
 
@@ -126,22 +129,39 @@ class OpenAIJudge:
                 for r in read_jsonl(cache_path):
                     self.cache[(r["model"], r["partial"], r["final"])] = r
 
+    TRANSIENT = ("RateLimitError", "APIConnectionError", "APITimeoutError", "InternalServerError")
+
+    def _params(self) -> dict:
+        # max_completion_tokens leaves room for hidden reasoning tokens on reasoning models; the JSON is ~15 tokens
+        base = {"temperature": 0, "seed": 0, "max_completion_tokens": 400, "response_format": {"type": "json_object"}}
+        return {k: v for k, v in base.items() if k not in self.dropped_params}
+
     def _call(self, p: str, f: str) -> dict:
+        import re as _re  # noqa: PLC0415
         import time  # noqa: PLC0415
 
-        for attempt in range(self.max_retries):
+        attempt = 0
+        while True:
+            params = self._params()
             try:
-                r = self.client.chat.completions.create(
-                    model=self.model, messages=_messages(p, f), temperature=0, seed=0, max_tokens=40,
-                    response_format={"type": "json_object"})
-                return {"model": self.model, "partial": p, "final": f, "reply": r.choices[0].message.content,
-                        "served_model": r.model, "fingerprint": getattr(r, "system_fingerprint", None)}
-            except Exception as e:  # rate limits / transient network errors: back off and retry
-                if attempt == self.max_retries - 1:
+                r = self.client.chat.completions.create(model=self.model, messages=_messages(p, f), **params)
+                return {"model": self.model, "partial": p, "final": f, "reply": r.choices[0].message.content or "",
+                        "served_model": r.model, "fingerprint": getattr(r, "system_fingerprint", None),
+                        "params": sorted(params)}
+            except Exception as e:
+                name, msg = type(e).__name__, str(e)
+                bad = [k for k in params if _re.search(rf"\b{k}\b", msg)] if name == "BadRequestError" else []
+                if bad and ("nsupported" in msg or "not support" in msg):
+                    # this model rejects a parameter (e.g. temperature on reasoning models): drop it once,
+                    # for every later call, and record it so the paper states the exact settings used
+                    with self.lock:
+                        self.dropped_params.update(bad)
+                    continue
+                attempt += 1
+                if name not in self.TRANSIENT or attempt >= self.max_retries:
                     raise
-                print(f"[judge] retry {attempt + 1} after {type(e).__name__}: {str(e)[:120]}", flush=True)
+                print(f"[judge] retry {attempt} after {name}: {msg[:120]}", flush=True)
                 time.sleep(min(60, 2 ** attempt * 2))
-        raise RuntimeError("unreachable")
 
     def batch(self, pairs: list[tuple[str, str]]) -> list[Judgement]:
         from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
@@ -318,4 +338,5 @@ def build_real_labels(manifest_path: str, partials_path: str, out_path: str, jud
             "judge_parse_failures": getattr(judge, "parse_failures", 0),
             "judge_served_models": dict(getattr(judge, "served_models", {})) or None,
             "judge_fingerprints": dict(getattr(judge, "fingerprints", {})) or None,
+            "judge_dropped_params": sorted(getattr(judge, "dropped_params", [])) or None,
             "relation_counts": dict(Counter(p["relation"] for o in out for p in o["partials"]))}

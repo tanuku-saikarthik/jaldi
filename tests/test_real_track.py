@@ -332,7 +332,7 @@ def test_openai_judge_caches_replies_and_records_model(tmp_path, monkeypatch):
     class _Completions:
         def create(self, model, messages, **kw):
             calls.append(messages[0]["content"])
-            assert kw["temperature"] == 0 and kw["response_format"] == {"type": "json_object"}
+            assert kw["response_format"] == {"type": "json_object"} and "max_tokens" not in kw
             rel = "conflict" if 'PARTIAL: "booking cancel"' in messages[0]["content"] else "less"
             msg = types.SimpleNamespace(content=f'{{"complete": true, "relation": "{rel}"}}')
             return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg)], model=model + "-2026",
@@ -360,3 +360,31 @@ def test_counting_judge_dry_run():
     cj = CountingJudge()
     judge_turns(turns, cj)
     assert cj.n_calls == 2 and cj.prompt_chars > 0  # duplicates and the identical final are not sent
+
+
+def test_openai_judge_drops_parameters_the_model_rejects(tmp_path, monkeypatch):
+    import types
+
+    class BadRequestError(Exception):
+        pass
+
+    seen = []
+
+    class _Completions:
+        def create(self, model, messages, **kw):
+            seen.append(sorted(kw))
+            if "temperature" in kw:
+                raise BadRequestError("Error code: 400 - Unsupported value: 'temperature' does not support 0")
+            msg = types.SimpleNamespace(content='{"complete": false, "relation": "less"}')
+            return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg)], model=model,
+                                         system_fingerprint=None)
+
+    class _Client:
+        chat = types.SimpleNamespace(completions=_Completions())
+
+    monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(OpenAI=_Client))
+    from jaldi.labels.real_judge import OpenAIJudge
+
+    j = OpenAIJudge("reasoner", str(tmp_path / "c.jsonl"), workers=1)
+    assert [x.relation for x in j.batch([("a", "a b"), ("c", "c d")])] == ["less", "less"]
+    assert j.dropped_params == {"temperature"} and len(seen) == 3  # one rejected call, then two clean ones
