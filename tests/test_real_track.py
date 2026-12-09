@@ -433,3 +433,17 @@ def test_judge_prompt_examples_are_balanced_across_languages():
     deva = [ln for ln in ex if any("\u0900" <= ch <= "\u097f" for ch in ln)]
     assert len(deva) == 6 and sorted(ln.rsplit('"relation": "', 1)[1][:4] for ln in deva) == \
         ["conf", "conf", "less", "less", "same", "same"]
+
+
+def test_conflict_cause_split():
+    from jaldi.eval.real_m1 import flip, late_flip, prefix_status
+
+    f = "Yes I'm also looking for a train from Cambridge to Kingsland"
+    assert prefix_status("Yes. I'm also looking for a train from", f) == "prefix"
+    assert prefix_status("Yes. I'm also looking for a train from Canada", f) == "last_word"
+    assert prefix_status("Yes I'm also booking for a train from Canada", f) == "revised"
+    t = {"final_text": "mujhe kal ki booking cancel nahi karni", "partials": [
+        {"text": "mujhe kal ki booking cancel", "actionable": 1, "contradicts": 1},
+        {"text": "mujhe kal ki booking cancel na", "actionable": 1, "contradicts": 1}]}
+    assert flip(t, "prefix") and flip(t, "last_word") and not flip(t, "revised")
+    assert late_flip(t, 2, "prefix") and not late_flip(t, 1, "prefix")

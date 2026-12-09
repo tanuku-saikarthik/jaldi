@@ -5,6 +5,12 @@ Definitions (all from labels.jsonl, no hand-set numbers):
   flip          some partial looked complete (actionable) but the judge says the final transcript conflicts
   late flip@k   a conflicting complete-looking partial exists that is missing only the last <=k words
 Gap CI: each language's turns are bootstrapped independently, difference of means, 95% percentile CI.
+
+Every conflict is also split by its CAUSE, from the text alone (no judge involved):
+  prefix        the partial is an exact word prefix of the final transcript: the meaning changed because more
+                words arrived (the linguistic effect the verb-final hypothesis is about)
+  last_word     all words but the last match; the last word was cut off mid-way and mis-recognised (ASR artifact)
+  revised       an earlier word was revised too (ASR artifact)
 """
 
 from __future__ import annotations
@@ -26,10 +32,31 @@ from .metrics import mean_ci
 LANGS = ("en", "hi", "hinglish")
 
 
-def late_flip(turn: dict, k: int) -> bool:
+CAUSES = ("prefix", "last_word", "revised")
+
+
+def prefix_status(partial: str, final: str) -> str:
+    """How the partial's words relate to the final transcript's words (normalised tokens)."""
+    p, f = tokens(partial), tokens(final)
+    if not p or (len(p) <= len(f) and f[: len(p)] == p):
+        return "prefix"
+    if len(p) <= len(f) and f[: len(p) - 1] == p[:-1]:
+        return "last_word"
+    return "revised"
+
+
+def _is_flip(p: dict, final: str, cause: str | None) -> bool:
+    return bool(p["actionable"] and p["contradicts"]) and (cause is None or prefix_status(p["text"], final) == cause)
+
+
+def flip(turn: dict, cause: str | None = None) -> bool:
+    return any(_is_flip(p, turn["final_text"], cause) for p in turn["partials"])
+
+
+def late_flip(turn: dict, k: int, cause: str | None = None) -> bool:
     n_final = len(tokens(turn["final_text"]))
     for p in turn["partials"]:
-        if p["actionable"] and p["contradicts"]:
+        if _is_flip(p, turn["final_text"], cause):
             missing = n_final - len(tokens(p["text"]))
             if 1 <= missing <= k:
                 return True
@@ -59,6 +86,15 @@ def real_m1(turns: list[dict], cfg: Config, base_lang: str = "en") -> dict:
         l1 = [float(late_flip(t, 1)) for t in ts]
         l2 = [float(late_flip(t, 2)) for t in ts]
         series[lang] = {"flip": flips, "late_flip_1": l1, "late_flip_2": l2}
+        by_cause = {}
+        for c in CAUSES:
+            fc = [float(flip(t, c)) for t in ts]
+            lc = [float(late_flip(t, 2, c)) for t in ts]
+            series[lang][f"flip_{c}"], series[lang][f"late_flip_2_{c}"] = fc, lc
+            by_cause[c] = {"flip_rate": mean_ci(fc, cfg.bootstrap, cfg.seed),
+                           "late_flip_rate_last2_words": mean_ci(lc, cfg.bootstrap, cfg.seed)}
+        conf = [prefix_status(p["text"], t["final_text"]) for t in ts for p in t["partials"]
+                if p["actionable"] and p["contradicts"]]
         rel = [p["relation"] for t in ts for p in t["partials"]]
         out["by_lang"][lang] = {
             "n_turns": len(ts), "n_speakers": len({t["speaker"] for t in ts}),
@@ -69,6 +105,8 @@ def real_m1(turns: list[dict], cfg: Config, base_lang: str = "en") -> dict:
             "late_flip_rate_last2_words": mean_ci(l2, cfg.bootstrap, cfg.seed),
             "l2_headroom_ms_median": float(np.median([oracle_headroom(t, "l2") for t in ts])),
             "relation_share": {r: rel.count(r) / len(rel) for r in ("same", "less", "conflict")},
+            "by_cause": by_cause,
+            "conflict_partials_by_cause": {c: conf.count(c) for c in CAUSES},
         }
     if base_lang in series:
         for lang in series:
@@ -76,7 +114,7 @@ def real_m1(turns: list[dict], cfg: Config, base_lang: str = "en") -> dict:
                 continue
             out["gap_vs_base"][lang] = {
                 m: gap_ci(series[lang][m], series[base_lang][m], cfg.bootstrap, cfg.seed)
-                for m in ("flip", "late_flip_1", "late_flip_2")}
+                for m in ("flip", "late_flip_1", "late_flip_2", "flip_prefix", "late_flip_2_prefix")}
     test = [t for t in turns if t["split"] == "test"]
     for lang in LANGS:
         views = [make_view(t) for t in test if t["lang"] == lang]

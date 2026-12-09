@@ -256,7 +256,6 @@ def _tagged(name: str, tag: str | None) -> str:
 
 
 def cmd_real_label(cfg: Config, args) -> None:
-    from .eval.real_m1 import real_m1
     from .labels.real_judge import PROMPT, PROMPT_VERSION, build_real_labels
 
     (cfg.results / f"judge_prompt_{PROMPT_VERSION}.txt").write_text(PROMPT, encoding="utf-8")  # paper appendix
@@ -276,14 +275,30 @@ def cmd_real_label(cfg: Config, args) -> None:
         return
     write_json(cfg.results / _tagged("labels_meta.json", args.tag), {**meta, "mode": "audio_real"})
     print(json.dumps(meta, indent=1, ensure_ascii=False))
+    _m1(cfg, labels, args.tag, {"kind": meta["judge"], "model": meta["judge_model"]})
+
+
+def _m1(cfg: Config, labels, tag, judge_info) -> None:
+    from .eval.real_m1 import real_m1
+
     m1 = real_m1(read_jsonl(labels), cfg)
-    m1["judge"] = {"kind": meta["judge"], "model": meta["judge_model"]}
-    write_json(cfg.results / _tagged("m1_real.json", args.tag), m1)
+    m1["judge"] = judge_info
+    write_json(cfg.results / _tagged("m1_real.json", tag), m1)
     for lang, v in m1["by_lang"].items():
-        print(f"{lang}: n={v['n_turns']} flip={v['meaning_flip_rate'][0]:.3f} "
-              f"late<=2w={v['late_flip_rate_last2_words'][0]:.3f}")
+        c = v["by_cause"]
+        print(f"{lang}: n={v['n_turns']}  flip all={v['meaning_flip_rate'][0]:.3f}  "
+              f"linguistic(prefix)={c['prefix']['flip_rate'][0]:.3f}  "
+              f"asr last-word={c['last_word']['flip_rate'][0]:.3f}  asr revised={c['revised']['flip_rate'][0]:.3f}  "
+              f"| late<=2w linguistic={c['prefix']['late_flip_rate_last2_words'][0]:.3f}  "
+              f"conflict partials by cause={v['conflict_partials_by_cause']}")
     for lang, g in m1["gap_vs_base"].items():
-        print(f"gap {lang}-en (late<=2w): {g['late_flip_2'][0]:+.3f} CI [{g['late_flip_2'][1]:+.3f}, {g['late_flip_2'][2]:+.3f}]")
+        x = g["late_flip_2_prefix"]
+        print(f"gap {lang}-en (late<=2w, linguistic): {x[0]:+.3f} CI [{x[1]:+.3f}, {x[2]:+.3f}]")
+
+
+def cmd_real_m1(cfg: Config, args) -> None:
+    """Recompute M1 from existing labels (no judge calls)."""
+    _m1(cfg, cfg.data / _tagged("labels.jsonl", args.tag), args.tag, {"recomputed": True})
 
 
 def cmd_real_audit(cfg: Config, args) -> None:
@@ -372,6 +387,8 @@ def main(argv=None) -> None:
     p.add_argument("--tag", default=None, help="suffix for outputs, e.g. 'open' for a second judge")
     p.add_argument("--workers", type=int, default=8, help="parallel API requests (openai)")
     p.add_argument("--max-wer", type=float, default=0.6)
+    p = sub.add_parser("real-m1", help="recompute M1 from existing labels, no judge calls")
+    p.add_argument("--tag", default=None)
     p = sub.add_parser("real-audit")
     p.add_argument("--tag", default=None, help="which judge's labels to audit (matches real-label --tag)")
     p.add_argument("--n", type=int, default=100, help="rows per language to export")
@@ -394,7 +411,7 @@ def main(argv=None) -> None:
         "encoder": cmd_encoder, "train": cmd_train, "simulate": cmd_simulate,
         "report": cmd_report, "measure-ttr": cmd_measure_ttr, "all": cmd_all,
         "real-prepare": cmd_real_prepare, "real-partials": cmd_real_partials,
-        "real-label": cmd_real_label, "real-audit": cmd_real_audit,
+        "real-label": cmd_real_label, "real-audit": cmd_real_audit, "real-m1": cmd_real_m1,
     }[args.cmd](cfg, args)
 
 
