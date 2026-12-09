@@ -586,3 +586,26 @@ def test_cluster_bootstrap_is_wider_when_one_speaker_dominates():
     m2, lo2, hi2 = gap_ci(a, b, n=500)
     assert abs(m - 0.5) < 1e-9 and abs(m2 - 0.5) < 1e-9
     assert (hi - lo) > 2 * (hi2 - lo2)   # clustered interval is much wider
+
+
+def test_robustness_sampling_agreement_and_summary(tmp_path):
+    from jaldi import cli
+
+    turns = [{"lang": lg, "final_text": f"a b {lg} {i}", "speaker": f"{lg}{i}", "partials": [
+        {"text": "a", "relation": "less", "actionable": 0},
+        {"text": "a b", "relation": "conflict" if i % 4 == 0 else "same", "actionable": 1},
+        {"text": f"a b {lg} {i}", "relation": "same", "actionable": 1}]} for lg in ("en", "hi") for i in range(12)]
+    lp = tmp_path / "labels_oracle.jsonl"
+    lp.write_text("\n".join(json.dumps(t) for t in turns))
+    rows = cli._sample_pairs(lp, 20)
+    assert len(rows) == 20 and sum(r["relation"] == "conflict" for r in rows) == 6  # all conflicts kept
+    same = cli._agreement(rows, [Judgement(r["complete"], r["relation"]) for r in rows])
+    assert same["agreement"] == 1.0 and same["conflict_kept_hi"] == 1.0
+    res = tmp_path / "res"
+    res.mkdir()
+    (res / "m1_real_oracle.json").write_text(json.dumps({"by_lang": {"hi": {
+        "n_turns": 1, "n_speakers": 1, "by_cause": {"prefix": {"flip_rate": [0, 0, 0]}},
+        "meaning_flip_rate": [0, 0, 0]}}, "gap_vs_base": {}}))
+    cfg = Config(data_dir=str(tmp_path), results_dir=str(res))
+    cli.cmd_real_summary(cfg, None)
+    assert "oracle" in json.loads((res / "summary.json").read_text())

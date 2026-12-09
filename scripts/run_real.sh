@@ -14,7 +14,9 @@
 #     asr    = Whisper on growing audio prefixes (realistic)
 #     stable = asr minus the still-unstable last word (what production systems do)
 #     oracle = reference words timed by CTC forced alignment, no ASR (the clean language test)
-#   JUDGE2_MODEL=...   second, open judge through transformers (e.g. an HF repo id); outputs tagged _open
+#   OPEN_JUDGE=...     open second judge for the robustness sample (default Qwen/Qwen2.5-7B-Instruct)
+#   ROBUST_N=600       size of the robustness sample (all conflicts + random others)
+#   SKIP_MODELS=1      skip features / policy models / simulation
 #   ASR_HI=indicconformer   Hindi ASR engine for partials
 # Outputs: $DATA (wavs, manifest, partials, labels, judge cache; not in git) and $RES/*.json (commit these).
 set -euo pipefail
@@ -79,9 +81,10 @@ if step label; then
     echo "== judge [$c]: $JUDGE_MODEL (all languages)"
     $J real-label --judge openai --llm-model "$JUDGE_MODEL" --partials "$c"
   done
-  if [ -n "${JUDGE2_MODEL:-}" ]; then
-    echo "== second judge (open) on oracle: $JUDGE2_MODEL"
-    $J real-label --judge hf --llm-model "$JUDGE2_MODEL" --partials oracle --tag oracle_open
+  if [[ " $CONDITIONS " == *" oracle "* ]]; then
+    echo "== judge robustness on an oracle sample: GPT asked again + open model ${OPEN_JUDGE:-Qwen/Qwen2.5-7B-Instruct}"
+    $J real-robust --tag oracle --n "${ROBUST_N:-600}" --llm-model "$JUDGE_MODEL" \
+       --open-model "${OPEN_JUDGE:-Qwen/Qwen2.5-7B-Instruct}" || echo "== robustness step failed (non-fatal)"
   fi
 fi
 
@@ -95,12 +98,12 @@ if step models && [ -z "${SKIP_MODELS:-}" ]; then
   # Models need speakers in train, val and test. A small smoke run (few dialogues) can miss a split by chance.
   if python -c "import json,sys; s={json.loads(l)['split'] for l in open('$DATA/manifest.jsonl')}; sys.exit(0 if {'train','val','test'}<=s else 1)"; then
     echo "== features / models / simulation"
-    $J features
-    $J train
-    $J simulate
+    { $J features && $J train && $J simulate; } || echo "== models step failed (non-fatal); results above are saved"
   else
     echo "== skipping models: manifest lacks a train/val/test split (too few speakers). Use a larger N."
   fi
 fi
+echo "== summary"
+$J real-summary || true
 deactivate
 echo "done. Results in $RES. Label $DATA/judge_audit.csv blind, then: $J real-audit --score $DATA/judge_audit.csv"

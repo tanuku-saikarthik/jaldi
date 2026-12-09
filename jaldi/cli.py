@@ -317,6 +317,95 @@ def cmd_real_complete(cfg: Config, args) -> None:
     print(json.dumps(res, indent=1))
 
 
+def _sample_pairs(labels_path, n: int, seed: int = 0) -> list[dict]:
+    """Stratified sample of judged (partial, final) pairs: every conflict plus a random share of the rest."""
+    import random
+
+    rng = random.Random(seed)
+    seen, conf, rest = set(), [], []
+    for t in read_jsonl(labels_path):
+        for p in t["partials"]:
+            key = (p["text"], t["final_text"])
+            if key in seen or p["text"] == t["final_text"]:
+                continue
+            seen.add(key)
+            row = {"lang": t["lang"], "partial": p["text"], "final": t["final_text"], "relation": p["relation"],
+                   "complete": bool(p["actionable"])}
+            (conf if p["relation"] == "conflict" else rest).append(row)
+    rng.shuffle(conf)
+    rng.shuffle(rest)
+    return (conf[: n // 3] + rest)[:n]
+
+
+def _agreement(rows: list[dict], other: list) -> dict:
+    import numpy as np
+    from sklearn.metrics import cohen_kappa_score
+
+    a = [r["relation"] for r in rows]
+    b = [j.relation for j in other]
+    out = {"n": len(rows), "agreement": float(np.mean([x == y for x, y in zip(a, b, strict=True)])),
+           "kappa": float(cohen_kappa_score(a, b)) if len(set(a) | set(b)) > 1 else None,
+           "confusion": dict(Counter(f"{x}->{y}" for x, y in zip(a, b, strict=True)))}
+    for lg in sorted({r["lang"] for r in rows}):
+        idx = [i for i, r in enumerate(rows) if r["lang"] == lg]
+        out[f"agreement_{lg}"] = float(np.mean([a[i] == b[i] for i in idx]))
+        ca = [i for i in idx if a[i] == "conflict"]
+        out[f"conflict_kept_{lg}"] = (float(np.mean([b[i] == "conflict" for i in ca])) if ca else None)
+    return out
+
+
+def cmd_real_robust(cfg: Config, args) -> None:
+    """Judge robustness on a sample of the oracle labels: GPT re-asked (self-consistency) and an open model."""
+    from .labels import real_judge as RJ
+
+    labels = cfg.data / _tagged("labels.jsonl", args.tag)
+    rows = _sample_pairs(labels, args.n)
+    pairs = [(r["partial"], r["final"]) for r in rows]
+    res = {"labels": str(labels), "sample": len(rows)}
+    if args.llm_model:
+        class Rep(RJ.OpenAIJudge):
+            pv = RJ.PROMPT_VERSION + "-rep2"  # separate cache entries: a genuinely second request
+
+        j = Rep(args.llm_model, str(cfg.data / "judge_cache_openai.jsonl"), args.workers)
+        res["gpt_self_consistency"] = _agreement(rows, j.batch(pairs))
+        print(json.dumps(res["gpt_self_consistency"], indent=1))
+    if args.open_model:
+        j2 = RJ.HFJudge(args.open_model)
+        res["open_judge"] = {"model": args.open_model, **_agreement(rows, j2.batch(pairs)),
+                             "parse_failures": j2.parse_failures}
+        print(json.dumps(res["open_judge"], indent=1))
+    write_json(cfg.results / _tagged("judge_robustness.json", args.tag), res)
+
+
+def cmd_real_summary(cfg: Config, args) -> None:
+    """All headline numbers in one file: results/summary.json."""
+    from pathlib import Path as _P
+
+    out = {}
+    for name in ("oracle", None, "stable"):
+        f = cfg.results / _tagged("m1_real.json", name)
+        if not _P(f).exists():
+            continue
+        m = json.loads(_P(f).read_text())
+        cond = name or "asr"
+        out[cond] = {"by_lang": {lg: {
+            "n_turns": v["n_turns"], "n_speakers": v["n_speakers"], "mean_turn_ms": v.get("mean_turn_ms"),
+            "flip_linguistic": v["by_cause"]["prefix"]["flip_rate"],
+            "late_flip_last1s_linguistic": v["by_cause"]["prefix"].get("late_flip_rate_last1s"),
+            "negation_flip": v.get("linguistic_negation_flip_rate"),
+            "flip_types": v.get("linguistic_flip_turns_by_type"),
+            "headroom_share": v.get("l2_headroom_frac"), "flip_all_causes": v["meaning_flip_rate"]}
+            for lg, v in m["by_lang"].items()},
+            "gap_vs_en": m.get("gap_vs_base"), "gap_ci_method": m.get("gap_ci_method")}
+    for extra in ("final_complete_meta.json", "judge_robustness_oracle.json", "real_partials_meta.json",
+                  "real_partials_oracle_meta.json"):
+        f = cfg.results / extra
+        if _P(f).exists():
+            out[extra.removesuffix(".json")] = json.loads(_P(f).read_text())
+    write_json(cfg.results / "summary.json", out)
+    print(json.dumps(out, indent=1, ensure_ascii=False)[:6000])
+
+
 def cmd_real_label(cfg: Config, args) -> None:
     from .labels.real_judge import PROMPT, PROMPT_VERSION, build_real_labels
 
@@ -462,6 +551,13 @@ def main(argv=None) -> None:
     p = sub.add_parser("real-complete", help="drop cut-off reference turns (same LLM check for every language)")
     p.add_argument("--llm-model", required=True)
     p.add_argument("--workers", type=int, default=8)
+    p = sub.add_parser("real-robust", help="judge self-consistency (GPT re-asked) and an open second judge")
+    p.add_argument("--tag", default="oracle")
+    p.add_argument("--n", type=int, default=600)
+    p.add_argument("--llm-model", default=None)
+    p.add_argument("--open-model", default=None)
+    p.add_argument("--workers", type=int, default=8)
+    p = sub.add_parser("real-summary", help="collect headline numbers into results/summary.json")
     p = sub.add_parser("real-label")
     p.add_argument("--judge", choices=["openai", "hf", "vllm", "lexical", "count"], default="openai",
                    help="count = dry run: number of judge calls and approx tokens, no API use")
@@ -498,6 +594,7 @@ def main(argv=None) -> None:
         "report": cmd_report, "measure-ttr": cmd_measure_ttr, "all": cmd_all,
         "real-prepare": cmd_real_prepare, "real-partials": cmd_real_partials,
         "real-label": cmd_real_label, "real-audit": cmd_real_audit, "real-m1": cmd_real_m1, "real-stable": cmd_real_stable, "real-peek": cmd_real_peek, "real-complete": cmd_real_complete,
+        "real-robust": cmd_real_robust, "real-summary": cmd_real_summary,
         "real-oracle": cmd_real_oracle,
     }[args.cmd](cfg, args)
 
