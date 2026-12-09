@@ -388,3 +388,37 @@ def test_openai_judge_drops_parameters_the_model_rejects(tmp_path, monkeypatch):
     j = OpenAIJudge("reasoner", str(tmp_path / "c.jsonl"), workers=1)
     assert [x.relation for x in j.batch([("a", "a b"), ("c", "c d")])] == ["less", "less"]
     assert j.dropped_params == {"temperature"} and len(seen) == 3  # one rejected call, then two clean ones
+
+
+def test_openai_judge_survives_output_limit_and_bad_items(tmp_path, monkeypatch):
+    import types
+
+    class BadRequestError(Exception):
+        pass
+
+    def reply(model, text):
+        msg = types.SimpleNamespace(content=text)
+        return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg)], model=model, system_fingerprint=None)
+
+    class _Completions:
+        def create(self, model, messages, **kw):
+            c = messages[0]["content"]
+            if 'PARTIAL: "long"' in c and kw["max_completion_tokens"] < 4000:
+                raise BadRequestError("Error code: 400 - Could not finish the message because max_tokens or model "
+                                      "output limit was reached.")
+            if 'PARTIAL: "broken"' in c:
+                raise BadRequestError("Error code: 400 - something else went wrong")
+            return reply(model, '{"complete": true, "relation": "same"}')
+
+    class _Client:
+        chat = types.SimpleNamespace(completions=_Completions())
+
+    monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(OpenAI=_Client))
+    from jaldi.labels.real_judge import OpenAIJudge
+
+    cache = tmp_path / "c.jsonl"
+    j = OpenAIJudge("m", str(cache), workers=2)
+    out = j.batch([("long", "long x"), ("broken", "broken x"), ("fine", "fine x")])
+    assert [x.relation for x in out] == ["same", "less", "same"]  # failed item -> conservative 'less'
+    assert j.budget_raises == 1 and j.errors["BadRequestError"] == 1 and j.parse_failures == 1
+    assert len(cache.read_text().splitlines()) == 2  # the failed item is not cached, a re-run retries it

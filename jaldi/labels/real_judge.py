@@ -122,6 +122,7 @@ class OpenAIJudge:
         import threading  # noqa: PLC0415
 
         self.lock, self.dropped_params = threading.Lock(), set()
+        self.errors, self.budget_raises = Counter(), 0
         if cache_path:
             from pathlib import Path  # noqa: PLC0415
 
@@ -133,16 +134,19 @@ class OpenAIJudge:
 
     def _params(self) -> dict:
         # max_completion_tokens leaves room for hidden reasoning tokens on reasoning models; the JSON is ~15 tokens
-        base = {"temperature": 0, "seed": 0, "max_completion_tokens": 400, "response_format": {"type": "json_object"}}
+        base = {"temperature": 0, "seed": 0, "max_completion_tokens": 400, "reasoning_effort": "low",
+                "response_format": {"type": "json_object"}}
         return {k: v for k, v in base.items() if k not in self.dropped_params}
 
     def _call(self, p: str, f: str) -> dict:
         import re as _re  # noqa: PLC0415
         import time  # noqa: PLC0415
 
-        attempt = 0
+        attempt, budget = 0, None
         while True:
             params = self._params()
+            if budget:
+                params["max_completion_tokens"] = budget
             try:
                 r = self.client.chat.completions.create(model=self.model, messages=_messages(p, f), **params)
                 return {"model": self.model, "partial": p, "final": f, "reply": r.choices[0].message.content or "",
@@ -150,6 +154,11 @@ class OpenAIJudge:
                         "params": sorted(params)}
             except Exception as e:
                 name, msg = type(e).__name__, str(e)
+                if name == "BadRequestError" and ("output limit" in msg or "max_tokens" in msg) and budget != 4000:
+                    budget = 4000  # hidden reasoning used the budget: retry this item once with more room
+                    with self.lock:
+                        self.budget_raises += 1
+                    continue
                 bad = [k for k in params if _re.search(rf"\b{k}\b", msg)] if name == "BadRequestError" else []
                 if bad and ("nsupported" in msg or "not support" in msg):
                     # this model rejects a parameter (e.g. temperature on reasoning models): drop it once,
@@ -159,7 +168,11 @@ class OpenAIJudge:
                     continue
                 attempt += 1
                 if name not in self.TRANSIENT or attempt >= self.max_retries:
-                    raise
+                    # one bad item must not kill the run: no reply, not cached (a re-run retries it)
+                    print(f"[judge] giving up on one item after {name}: {msg[:160]}", flush=True)
+                    with self.lock:
+                        self.errors[name] += 1
+                    return {"model": self.model, "partial": p, "final": f, "reply": "", "error": f"{name}: {msg[:300]}"}
                 print(f"[judge] retry {attempt} after {name}: {msg[:120]}", flush=True)
                 time.sleep(min(60, 2 ** attempt * 2))
 
@@ -172,7 +185,7 @@ class OpenAIJudge:
             with ThreadPoolExecutor(self.workers) as ex:
                 for k, r in enumerate(ex.map(lambda pf: self._call(*pf), todo), 1):
                     self.cache[(self.model, r["partial"], r["final"])] = r
-                    if self.cache_path:
+                    if self.cache_path and "error" not in r:
                         with open(self.cache_path, "a", encoding="utf-8") as fh:
                             fh.write(json.dumps(r, ensure_ascii=False) + "\n")
                     if k % 200 == 0 or k == len(todo):
@@ -339,4 +352,6 @@ def build_real_labels(manifest_path: str, partials_path: str, out_path: str, jud
             "judge_served_models": dict(getattr(judge, "served_models", {})) or None,
             "judge_fingerprints": dict(getattr(judge, "fingerprints", {})) or None,
             "judge_dropped_params": sorted(getattr(judge, "dropped_params", [])) or None,
+            "judge_errors": dict(getattr(judge, "errors", {})) or None,
+            "judge_budget_raises": getattr(judge, "budget_raises", None),
             "relation_counts": dict(Counter(p["relation"] for o in out for p in o["partials"]))}
