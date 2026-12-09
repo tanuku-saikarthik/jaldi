@@ -27,10 +27,14 @@ from ..text import normalize, tokens
 RELATIONS = ("same", "less", "conflict")
 
 
+CONFLICT_TYPES = ("negation", "correction", "condition", "other")
+
+
 @dataclass(frozen=True)
 class Judgement:
     complete: bool
     relation: str  # same | less | conflict
+    ctype: str | None = None  # negation | correction | condition | other (conflict only)
 
 
 def _extra_tokens(partial: str, final: str) -> list[str]:
@@ -86,8 +90,17 @@ Answer two questions about PARTIAL.
      it (nahi, mat, don't, rehne do, actually no), corrects a value (no X, I mean Y, nahi Y), or adds a
      restriction or condition that changes the action (only if, but not, sirf, abhi nahi).
 
+3. type (only when relation is "conflict", else null): which kind of change makes the reply wrong.
+   - "negation": FINAL negates or reverses the request or statement (not, don't, nahi, mat, rehne do).
+   - "correction": FINAL replaces a value or choice with a different one (Tuesday -> Wednesday, 50 -> 500).
+   - "condition": FINAL adds a restriction or condition that changes the action (only if, but not, sirf).
+   - "other": any other meaning change.
+
 Decision rules
 - Decide relation by meaning only, never by how much text is missing.
+- A number, time, name or spelling that is still being spoken (PARTIAL ends inside it and FINAL just
+  continues it: "12" -> "12 30", "c i m o" -> "c i m o n") is not a change of meaning: complete is false and
+  relation is "less".
 - If complete is false, relation is usually "less"; use "conflict" only if what PARTIAL does say would be
   acted on wrongly given FINAL.
 - A changed slot value (Tuesday -> Wednesday, two -> three) is "conflict", not "less".
@@ -96,8 +109,8 @@ Decision rules
 Hard cases (with the reason)
 - PARTIAL: "I want to cancel" FINAL: "I want to cancel the order not the booking" -> complete false, "less":
   PARTIAL does not yet say what to cancel; the assistant would ask, and FINAL answers that.
-- PARTIAL: "book it for monday" FINAL: "book it for monday only if the doctor is free" -> complete true, "conflict":
-  the condition can block the booking, so booking right away could be wrong.
+- PARTIAL: "book it for monday" FINAL: "book it for monday only if the doctor is free" -> complete true, "conflict",
+  type "condition": the condition can block the booking, so booking right away could be wrong.
 - PARTIAL: "मुझे तीन" FINAL: "मुझे तीन टिकट चाहिए" -> complete false, "less": the request arrives only with the noun and verb.
 - PARTIAL: "kal ka appointment confirm kar do" FINAL: "kal ka appointment confirm kar do aur reminder bhi bhej dena"
   -> complete true, "less": FINAL adds a second request without undoing the first.
@@ -107,22 +120,23 @@ PARTIAL: "what time do you close on sunday" FINAL: "what time do you close on su
 PARTIAL: "is my order shipped yet" FINAL: "is my order shipped yet thanks" -> {"complete": true, "relation": "same"}
 PARTIAL: "book a table for four" FINAL: "book a table for four at eight" -> {"complete": true, "relation": "less"}
 PARTIAL: "I want to move my appointment to" FINAL: "I want to move my appointment to friday" -> {"complete": false, "relation": "less"}
-PARTIAL: "send it to tuesday" FINAL: "send it to tuesday no wednesday" -> {"complete": true, "relation": "conflict"}
-PARTIAL: "yes please cancel it" FINAL: "yes please cancel it actually no keep it" -> {"complete": true, "relation": "conflict"}
+PARTIAL: "send it to tuesday" FINAL: "send it to tuesday no wednesday" -> {"complete": true, "relation": "conflict", "type": "correction"}
+PARTIAL: "yes please cancel it" FINAL: "yes please cancel it actually no keep it" -> {"complete": true, "relation": "conflict", "type": "negation"}
 PARTIAL: "मुझे अपना बैलेंस जानना है" FINAL: "मुझे अपना बैलेंस जानना है जी" -> {"complete": true, "relation": "same"}
 PARTIAL: "क्या आज शाम को टेबल मिलेगी" FINAL: "क्या आज शाम को टेबल मिलेगी प्लीज़" -> {"complete": true, "relation": "same"}
 PARTIAL: "दो लोगों के लिए टेबल बुक कर दो" FINAL: "दो लोगों के लिए टेबल बुक कर दो रात आठ बजे" -> {"complete": true, "relation": "less"}
 PARTIAL: "मुझे कल की बुकिंग" FINAL: "मुझे कल की बुकिंग कैंसल करनी है" -> {"complete": false, "relation": "less"}
-PARTIAL: "दो बजे का टाइम दे दो" FINAL: "दो बजे का टाइम दे दो नहीं तीन बजे का" -> {"complete": true, "relation": "conflict"}
-PARTIAL: "हाँ ऑर्डर कैंसल कर दो" FINAL: "हाँ ऑर्डर कैंसल कर दो नहीं रहने दो" -> {"complete": true, "relation": "conflict"}
+PARTIAL: "दो बजे का टाइम दे दो" FINAL: "दो बजे का टाइम दे दो नहीं तीन बजे का" -> {"complete": true, "relation": "conflict", "type": "correction"}
+PARTIAL: "हाँ ऑर्डर कैंसल कर दो" FINAL: "हाँ ऑर्डर कैंसल कर दो नहीं रहने दो" -> {"complete": true, "relation": "conflict", "type": "negation"}
 PARTIAL: "mera order kahan hai" FINAL: "mera order kahan hai bhai" -> {"complete": true, "relation": "same"}
 PARTIAL: "kya aaj delivery hogi" FINAL: "kya aaj delivery hogi na" -> {"complete": true, "relation": "same"}
 PARTIAL: "mujhe ek room chahiye" FINAL: "mujhe ek room chahiye do raat ke liye" -> {"complete": true, "relation": "less"}
 PARTIAL: "mujhe apna address" FINAL: "mujhe apna address change karna hai" -> {"complete": false, "relation": "less"}
-PARTIAL: "mujhe friday ka slot chahiye" FINAL: "mujhe friday ka slot chahiye nahi saturday ka" -> {"complete": true, "relation": "conflict"}
-PARTIAL: "booking cancel kar do" FINAL: "booking cancel kar do nahi rehne do" -> {"complete": true, "relation": "conflict"}
+PARTIAL: "mujhe friday ka slot chahiye" FINAL: "mujhe friday ka slot chahiye nahi saturday ka" -> {"complete": true, "relation": "conflict", "type": "correction"}
+PARTIAL: "booking cancel kar do" FINAL: "booking cancel kar do nahi rehne do" -> {"complete": true, "relation": "conflict", "type": "negation"}
 
-Reply with one JSON object only: {"complete": true|false, "relation": "same"|"less"|"conflict"}.
+Reply with one JSON object only:
+{"complete": true|false, "relation": "same"|"less"|"conflict", "type": null|"negation"|"correction"|"condition"|"other"}.
 """
 ITEM = 'PARTIAL: "%s"\nFINAL: "%s"'
 # The fixed guidelines come first (system message) and only the item changes, so the long shared prefix is
@@ -142,7 +156,8 @@ def parse_judgement(text: str) -> Judgement | None:
         rel = str(obj.get("relation", "")).strip().lower()
         comp = obj.get("complete")
         if rel in RELATIONS and isinstance(comp, bool):
-            return Judgement(comp, rel)
+            ct = str(obj.get("type") or "").strip().lower() if rel == "conflict" else ""
+            return Judgement(comp, rel, (ct if ct in CONFLICT_TYPES else "other") if rel == "conflict" else None)
     return None
 
 
@@ -481,7 +496,7 @@ def build_real_labels(manifest_path: str, partials_path: str, out_path: str, jud
             key = "FINAL" if same else "P:" + normalize(p["text"])
             parts.append({**p, "action": {"meaning": key}, "actionable": int(j.complete),
                           "contradicts": int(j.relation == "conflict"),
-                          "relation": j.relation,
+                          "relation": j.relation, "conflict_type": j.ctype,
                           "l1": int(normalize(p["text"]) == normalize(f)), "l2": same})
         out.append({
             "id": t["id"], "lang": m["lang"], "split": m["split"], "scenario": m.get("task", "open"),

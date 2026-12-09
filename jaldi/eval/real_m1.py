@@ -53,6 +53,21 @@ def flip(turn: dict, cause: str | None = None) -> bool:
     return any(_is_flip(p, turn["final_text"], cause) for p in turn["partials"])
 
 
+def late_flip_time(turn: dict, ms: float = 1000.0, cause: str | None = None) -> bool:
+    """A complete-looking conflicting partial within the last `ms` of speech. Time-based, so languages whose
+    verb groups span several words (Hindi: 'nahi karni hai') are not penalised as a word count would."""
+    se = float(turn.get("speech_end_ms") or turn["eot_ms"])
+    return any(_is_flip(p, turn["final_text"], cause) and se - p["t_ms"] <= ms for p in turn["partials"])
+
+
+def late_flip_frac(turn: dict, frac: float = 0.25, cause: str | None = None) -> bool:
+    """A complete-looking conflicting partial in the last `frac` of the turn (first partial -> end of speech)."""
+    se = float(turn.get("speech_end_ms") or turn["eot_ms"])
+    t0 = turn["partials"][0]["t_ms"]
+    span = max(1.0, se - t0)
+    return any(_is_flip(p, turn["final_text"], cause) and (se - p["t_ms"]) / span <= frac for p in turn["partials"])
+
+
 def late_flip(turn: dict, k: int, cause: str | None = None) -> bool:
     n_final = len(tokens(turn["final_text"]))
     for p in turn["partials"]:
@@ -74,6 +89,33 @@ def gap_ci(a: list[float], b: list[float], n: int = 1000, seed: int = 0) -> tupl
     return float(a.mean() - b.mean()), float(lo), float(hi)
 
 
+def gap_ci_grouped(a: list[float], ga: list[str], b: list[float], gb: list[str], n: int = 1000,
+                   seed: int = 0) -> tuple[float, float, float]:
+    """mean(a) - mean(b), 95% CI from a cluster bootstrap: speakers (groups) are resampled with replacement
+    within each language, so repeated turns of one speaker do not shrink the interval."""
+    if not a or not b:
+        return float("nan"), float("nan"), float("nan")
+    rng = np.random.default_rng(seed)
+
+    def clusters(x, g):
+        d = defaultdict(list)
+        for v, k in zip(x, g, strict=True):
+            d[k].append(v)
+        return [np.asarray(v, float) for v in d.values()]
+
+    ca, cb = clusters(a, ga), clusters(b, gb)
+
+    def draw(cs):
+        pick = rng.integers(0, len(cs), len(cs))
+        tot = sum(cs[i].sum() for i in pick)
+        cnt = sum(len(cs[i]) for i in pick)
+        return tot / cnt
+
+    d = [draw(ca) - draw(cb) for _ in range(n)]
+    lo, hi = np.percentile(d, [2.5, 97.5])
+    return float(np.mean(a) - np.mean(b)), float(lo), float(hi)
+
+
 def real_m1(turns: list[dict], cfg: Config, base_lang: str = "en") -> dict:
     out: dict = {"by_lang": {}, "gap_vs_base": {}, "pause_sweep_test": {}, "base_lang": base_lang,
                  "note": "flip = complete-looking partial whose reply would be wrong given the final transcript"}
@@ -86,15 +128,31 @@ def real_m1(turns: list[dict], cfg: Config, base_lang: str = "en") -> dict:
         l1 = [float(late_flip(t, 1)) for t in ts]
         l2 = [float(late_flip(t, 2)) for t in ts]
         series[lang] = {"flip": flips, "late_flip_1": l1, "late_flip_2": l2}
+        groups = [t["speaker"] for t in ts]
         by_cause = {}
         for c in CAUSES:
             fc = [float(flip(t, c)) for t in ts]
             lc = [float(late_flip(t, 2, c)) for t in ts]
+            lt = [float(late_flip_time(t, 1000.0, c)) for t in ts]
+            lf = [float(late_flip_frac(t, 0.25, c)) for t in ts]
             series[lang][f"flip_{c}"], series[lang][f"late_flip_2_{c}"] = fc, lc
+            series[lang][f"late_flip_1s_{c}"], series[lang][f"late_flip_q_{c}"] = lt, lf
             by_cause[c] = {"flip_rate": mean_ci(fc, cfg.bootstrap, cfg.seed),
-                           "late_flip_rate_last2_words": mean_ci(lc, cfg.bootstrap, cfg.seed)}
+                           "late_flip_rate_last2_words": mean_ci(lc, cfg.bootstrap, cfg.seed),
+                           "late_flip_rate_last1s": mean_ci(lt, cfg.bootstrap, cfg.seed),
+                           "late_flip_rate_last_quarter": mean_ci(lf, cfg.bootstrap, cfg.seed)}
+        series[lang]["headroom_frac"] = [oracle_headroom(t, "l2") / max(1.0, t["eot_ms"] - t["partials"][0]["t_ms"])
+                                         for t in ts]
         conf = [prefix_status(p["text"], t["final_text"]) for t in ts for p in t["partials"]
                 if p["actionable"] and p["contradicts"]]
+        # turn-level linguistic flips by conflict type (judge's type of the first such partial in the turn)
+        ftype = []
+        for t in ts:
+            ty = next((p.get("conflict_type") or "untyped" for p in t["partials"]
+                       if _is_flip(p, t["final_text"], "prefix")), None)
+            ftype.append(ty)
+        neg = [float(x == "negation") for x in ftype]
+        series[lang]["flip_negation_prefix"] = neg
         rel = [p["relation"] for t in ts for p in t["partials"]]
         out["by_lang"][lang] = {
             "n_turns": len(ts), "n_speakers": len({t["speaker"] for t in ts}),
@@ -111,16 +169,23 @@ def real_m1(turns: list[dict], cfg: Config, base_lang: str = "en") -> dict:
                                          for t in ts], cfg.bootstrap, cfg.seed),
             "mean_turn_ms": float(np.mean([t["eot_ms"] for t in ts])),
             "relation_share": {r: rel.count(r) / len(rel) for r in ("same", "less", "conflict")},
+            "n_turns_per_speaker_max": max(groups.count(g) for g in set(groups)),
             "by_cause": by_cause,
             "conflict_partials_by_cause": {c: conf.count(c) for c in CAUSES},
+            "linguistic_flip_turns_by_type": {k: ftype.count(k) for k in sorted({x for x in ftype if x})},
+            "linguistic_negation_flip_rate": mean_ci(neg, cfg.bootstrap, cfg.seed),
         }
+    spk = {lang: [t["speaker"] for t in turns if t["lang"] == lang] for lang in series}
+    out["gap_ci_method"] = "cluster bootstrap over speakers within each language"
     if base_lang in series:
         for lang in series:
             if lang == base_lang:
                 continue
             out["gap_vs_base"][lang] = {
-                m: gap_ci(series[lang][m], series[base_lang][m], cfg.bootstrap, cfg.seed)
-                for m in ("flip", "late_flip_1", "late_flip_2", "flip_prefix", "late_flip_2_prefix")}
+                m: gap_ci_grouped(series[lang][m], spk[lang], series[base_lang][m], spk[base_lang],
+                                  cfg.bootstrap, cfg.seed)
+                for m in ("flip", "late_flip_1", "late_flip_2", "flip_prefix", "late_flip_2_prefix",
+                          "late_flip_1s_prefix", "late_flip_q_prefix", "headroom_frac", "flip_negation_prefix")}
     test = [t for t in turns if t["split"] == "test"]
     for lang in LANGS:
         views = [make_view(t) for t in test if t["lang"] == lang]

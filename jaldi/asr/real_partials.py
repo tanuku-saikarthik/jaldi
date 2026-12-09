@@ -48,15 +48,27 @@ def real_partials(manifest_path: str, wav_dir: str, out_path: str, cfg: Config, 
         from ..features.turn_detector import TurnDetector  # noqa: PLC0415
 
         td = TurnDetector()
-    records, skipped = [], 0
+    import json  # noqa: PLC0415
     import time  # noqa: PLC0415
 
-    t0 = time.time()
-    for k, r in enumerate(rows, 1):
-        if k == 1 or k % 10 == 0 or k == len(rows):
+    # Resumable: every finished turn is appended to a work file at once, so a disconnect loses at most one
+    # turn. A re-run skips turns already there (same manifest ids); the final file is written at the end.
+    work = Path(str(out_path) + ".work")
+    ids = {r["id"] for r in rows}
+    records = [x for x in read_jsonl(work) if x["id"] in ids] if work.exists() else []
+    done = {x["id"] for x in records}
+    if done:
+        print(f"[partials] resuming: {len(done)} turns already done", flush=True)
+    skipped = 0
+    t0, n_new = time.time(), 0
+    todo = [r for r in rows if r["id"] not in done]
+    for k, r in enumerate(todo, 1):
+        rows_k = k
+        if rows_k == 1 or rows_k % 10 == 0 or rows_k == len(todo):
             el = time.time() - t0
-            eta = el / max(k - 1, 1) * (len(rows) - k + 1) if k > 1 else 0
-            print(f"[partials] turn {k}/{len(rows)}  elapsed {el / 60:.1f} min  eta {eta / 60:.1f} min", flush=True)
+            eta = el / max(rows_k - 1, 1) * (len(todo) - rows_k + 1) if rows_k > 1 else 0
+            print(f"[partials] turn {len(done) + rows_k}/{len(rows)}  elapsed {el / 60:.1f} min  "
+                  f"eta {eta / 60:.1f} min", flush=True)
         wav, sr = sf.read(Path(wav_dir) / r["wav"], dtype="float32")
         assert sr == SR
         name = asr_by_lang[r["lang"]]
@@ -65,9 +77,15 @@ def real_partials(manifest_path: str, wav_dir: str, out_path: str, cfg: Config, 
         if not partials:
             skipped += 1
             continue
-        records.append({"id": r["id"], "mode": "audio_real", "asr": name, "eot_ms": eot,
-                        "speech_end_ms": se, "final_text": partials[-1]["text"],
-                        "full_clip_text": engines[name]([padded], lang)[0][0], "partials": partials})
+        rec = {"id": r["id"], "mode": "audio_real", "asr": name, "eot_ms": eot,
+               "speech_end_ms": se, "final_text": partials[-1]["text"],
+               "full_clip_text": engines[name]([padded], lang)[0][0], "partials": partials}
+        records.append(rec)
+        n_new += 1
+        with work.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    order = {r["id"]: i for i, r in enumerate(rows)}
+    records.sort(key=lambda x: order[x["id"]])
     write_jsonl(out_path, records)
     agree = np.mean([normalize(x["final_text"]) == normalize(x["full_clip_text"]) for x in records]) if records else 0
     return {"turns": len(records), "skipped_no_partials": skipped,

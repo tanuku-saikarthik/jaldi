@@ -31,7 +31,7 @@ from .lexicon import DEVANAGARI_ENGLISH
 PRESETS = {
     # IndicVoices Hindi. Columns as listed on the dataset card; gated (accept terms + HF token).
     "indicvoices-hi": {
-        "dataset": "ai4bharat/IndicVoices", "config": "hindi", "split": "valid",
+        "dataset": "ai4bharat/IndicVoices", "config": "hindi", "split": ["valid", "train"],  # valid first
         "audio": "audio_filepath", "text": ["normalized", "text", "verbatim"],  # standard spelling (checked 2026-12-09)
         "speaker": "speaker_id", "task": "task_name", "duration": "duration",
         # Spontaneous role-play conversations only (closest to SpokenWOZ's role-play calls). The pilot showed the
@@ -131,8 +131,9 @@ def prepare_hf(preset: str, out_dir: str, per_lang: int, seed: int = 13, min_s: 
     spec = {**PRESETS.get(preset, {}), **(override or {})}
     if isinstance(spec.get("text"), str):
         spec["text"] = [spec["text"]]
+    splits = spec["split"] if isinstance(spec["split"], list) else [spec["split"]]
     try:
-        ds = load_dataset(spec["dataset"], spec.get("config"), split=spec["split"], streaming=True)
+        parts = [load_dataset(spec["dataset"], spec.get("config"), split=sp, streaming=True) for sp in splits]
     except Exception as e:  # noqa: BLE001
         if "gated" in str(e).lower():
             raise SystemExit(
@@ -141,7 +142,9 @@ def prepare_hf(preset: str, out_dir: str, per_lang: int, seed: int = 13, min_s: 
                 "accept the terms (or wait for approval), then re-run. Fine-grained tokens must allow "
                 "'public gated repos you can access'.") from e
         raise
-    ds = ds.cast_column(spec["audio"], Audio(decode=False))
+    import itertools  # noqa: PLC0415
+
+    ds = itertools.chain.from_iterable(d.cast_column(spec["audio"], Audio(decode=False)) for d in parts)
     rng = random.Random(seed)
     per_speaker: Counter = Counter()
     kept: Counter = Counter()

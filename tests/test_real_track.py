@@ -96,7 +96,7 @@ def test_spokenwoz_turns_from_word_times():
 
 
 def test_parse_judgement():
-    assert parse_judgement('ok {"complete": true, "relation": "conflict"}') == Judgement(True, "conflict")
+    assert parse_judgement('ok {"complete": true, "relation": "conflict"}') == Judgement(True, "conflict", "other")
     assert parse_judgement('{"complete": "yes", "relation": "same"}') is None
     assert parse_judgement("nonsense") is None
 
@@ -555,3 +555,34 @@ def test_openai_judge_retries_empty_reply_with_bigger_budget(tmp_path, monkeypat
     j = OpenAIJudge("m", str(tmp_path / "c.jsonl"), workers=1)
     assert [x.relation for x in j.batch([("a b", "a b c")])] == ["conflict"]
     assert budgets == [400, 4000] and j.parse_failures == 0 and j.budget_raises == 1
+
+
+def test_time_based_late_flip_does_not_penalise_multiword_verb_groups():
+    from jaldi.eval.real_m1 import late_flip, late_flip_frac, late_flip_time
+
+    t = {"final_text": "kal ki booking cancel nahi karni hai", "speech_end_ms": 3000, "eot_ms": 3500,
+         "partials": [{"t_ms": 400, "text": "kal", "actionable": 0, "contradicts": 0},
+                      {"t_ms": 2500, "text": "kal ki booking cancel", "actionable": 1, "contradicts": 1}]}
+    assert not late_flip(t, 2, "prefix")          # 3 words still to come: the word count misses it
+    assert late_flip_time(t, 1000.0, "prefix")    # but it is within the last second of speech
+    assert late_flip_frac(t, 0.25, "prefix")      # and within the last quarter of the turn
+
+
+def test_parse_judgement_conflict_type():
+    j = parse_judgement('{"complete": true, "relation": "conflict", "type": "negation"}')
+    assert j.relation == "conflict" and j.ctype == "negation"
+    assert parse_judgement('{"complete": true, "relation": "conflict", "type": "weird"}').ctype == "other"
+    assert parse_judgement('{"complete": false, "relation": "less", "type": null}').ctype is None
+
+
+def test_cluster_bootstrap_is_wider_when_one_speaker_dominates():
+    from jaldi.eval.real_m1 import gap_ci, gap_ci_grouped
+
+    a = [1.0] * 30 + [0.0] * 30          # 30 flips all from one speaker
+    ga = ["s0"] * 30 + [f"a{i}" for i in range(30)]
+    b = [0.0] * 60
+    gb = [f"b{i}" for i in range(60)]
+    m, lo, hi = gap_ci_grouped(a, ga, b, gb, n=500)
+    m2, lo2, hi2 = gap_ci(a, b, n=500)
+    assert abs(m - 0.5) < 1e-9 and abs(m2 - 0.5) < 1e-9
+    assert (hi - lo) > 2 * (hi2 - lo2)   # clustered interval is much wider
