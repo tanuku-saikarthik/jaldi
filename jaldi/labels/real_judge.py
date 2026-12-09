@@ -67,21 +67,26 @@ Languages: English, Hindi (Devanagari or romanized) and mixed Hindi-English.
 Answer two questions about PARTIAL:
 1. complete: would a sensible assistant treat PARTIAL as a finished request and answer it now? (true/false)
 2. relation: how does a reply to PARTIAL compare with the right reply to FINAL?
-   "same": the best reply is the same (FINAL adds nothing that changes it).
+   "same": the best reply is the same (FINAL adds nothing that changes it, e.g. only fillers or politeness).
    "less": the reply would be compatible but incomplete (FINAL adds needed details).
    "conflict": FINAL reverses, corrects or restricts the request (negation, correction, condition), so a reply to PARTIAL would be wrong.
 
-Examples
-PARTIAL: "mujhe kal ki booking cancel" FINAL: "mujhe kal ki booking cancel nahi karni" -> {"complete": true, "relation": "conflict"}
+Examples (one of each relation per language)
+PARTIAL: "what time do you close on sunday" FINAL: "what time do you close on sunday please" -> {"complete": true, "relation": "same"}
 PARTIAL: "book a table for four" FINAL: "book a table for four at eight" -> {"complete": true, "relation": "less"}
-PARTIAL: "मेरा ऑर्डर कहाँ है" FINAL: "मेरा ऑर्डर कहाँ है" -> {"complete": true, "relation": "same"}
-PARTIAL: "I want to move my appointment to" FINAL: "I want to move my appointment to Friday" -> {"complete": false, "relation": "less"}
-PARTIAL: "send it to Tuesday" FINAL: "send it to Tuesday no Wednesday" -> {"complete": true, "relation": "conflict"}
+PARTIAL: "send it to tuesday" FINAL: "send it to tuesday no wednesday" -> {"complete": true, "relation": "conflict"}
+PARTIAL: "मुझे अपना बैलेंस जानना है" FINAL: "मुझे अपना बैलेंस जानना है जी" -> {"complete": true, "relation": "same"}
+PARTIAL: "मुझे कल की बुकिंग" FINAL: "मुझे कल की बुकिंग कैंसल करनी है" -> {"complete": false, "relation": "less"}
+PARTIAL: "दो बजे का टाइम दे दो" FINAL: "दो बजे का टाइम दे दो नहीं तीन बजे का" -> {"complete": true, "relation": "conflict"}
+PARTIAL: "mera order kahan hai" FINAL: "mera order kahan hai bhai" -> {"complete": true, "relation": "same"}
+PARTIAL: "mujhe ek room chahiye" FINAL: "mujhe ek room chahiye do raat ke liye" -> {"complete": true, "relation": "less"}
+PARTIAL: "booking cancel kar do" FINAL: "booking cancel kar do nahi rehne do" -> {"complete": true, "relation": "conflict"}
 
 Reply with one JSON object only: {"complete": true|false, "relation": "same"|"less"|"conflict"}.
 PARTIAL: "%s"
 FINAL: "%s"
 """
+PROMPT_VERSION = __import__("hashlib").sha256(PROMPT.encode()).hexdigest()[:10]  # part of every cache key
 
 _JSON = re.compile(r"\{[^{}]*\}")
 
@@ -128,7 +133,7 @@ class OpenAIJudge:
 
             if Path(cache_path).exists():
                 for r in read_jsonl(cache_path):
-                    self.cache[(r["model"], r["partial"], r["final"])] = r
+                    self.cache[(r["model"], r.get("prompt"), r["partial"], r["final"])] = r
 
     TRANSIENT = ("RateLimitError", "APIConnectionError", "APITimeoutError", "InternalServerError")
 
@@ -149,7 +154,7 @@ class OpenAIJudge:
                 params["max_completion_tokens"] = budget
             try:
                 r = self.client.chat.completions.create(model=self.model, messages=_messages(p, f), **params)
-                return {"model": self.model, "partial": p, "final": f, "reply": r.choices[0].message.content or "",
+                return {"model": self.model, "prompt": PROMPT_VERSION, "partial": p, "final": f, "reply": r.choices[0].message.content or "",
                         "served_model": r.model, "fingerprint": getattr(r, "system_fingerprint", None),
                         "params": sorted(params)}
             except Exception as e:
@@ -172,19 +177,19 @@ class OpenAIJudge:
                     print(f"[judge] giving up on one item after {name}: {msg[:160]}", flush=True)
                     with self.lock:
                         self.errors[name] += 1
-                    return {"model": self.model, "partial": p, "final": f, "reply": "", "error": f"{name}: {msg[:300]}"}
+                    return {"model": self.model, "prompt": PROMPT_VERSION, "partial": p, "final": f, "reply": "", "error": f"{name}: {msg[:300]}"}
                 print(f"[judge] retry {attempt} after {name}: {msg[:120]}", flush=True)
                 time.sleep(min(60, 2 ** attempt * 2))
 
     def batch(self, pairs: list[tuple[str, str]]) -> list[Judgement]:
         from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
 
-        todo = [(p, f) for p, f in pairs if (self.model, p, f) not in self.cache]
+        todo = [(p, f) for p, f in pairs if (self.model, PROMPT_VERSION, p, f) not in self.cache]
         print(f"[judge] {len(pairs)} pairs, {len(pairs) - len(todo)} cached, {len(todo)} API calls", flush=True)
         if todo:
             with ThreadPoolExecutor(self.workers) as ex:
                 for k, r in enumerate(ex.map(lambda pf: self._call(*pf), todo), 1):
-                    self.cache[(self.model, r["partial"], r["final"])] = r
+                    self.cache[(self.model, PROMPT_VERSION, r["partial"], r["final"])] = r
                     if self.cache_path and "error" not in r:
                         with open(self.cache_path, "a", encoding="utf-8") as fh:
                             fh.write(json.dumps(r, ensure_ascii=False) + "\n")
@@ -192,7 +197,7 @@ class OpenAIJudge:
                         print(f"[judge] {k}/{len(todo)}", flush=True)
         res = []
         for p, f in pairs:
-            r = self.cache[(self.model, p, f)]
+            r = self.cache[(self.model, PROMPT_VERSION, p, f)]
             self.served_models[r.get("served_model")] += 1
             self.fingerprints[r.get("fingerprint")] += 1
             j = parse_judgement(r["reply"])
@@ -347,6 +352,7 @@ def build_real_labels(manifest_path: str, partials_path: str, out_path: str, jud
     write_jsonl(out_path, out)
     by_lang = Counter(o["lang"] for o in out)
     return {"judge": getattr(judge, "kind", "?"), "judge_model": getattr(judge, "model", None),
+            "prompt_version": PROMPT_VERSION,
             "n_turns": len(out), "by_lang": dict(by_lang), "dropped": dict(dropped),
             "judge_parse_failures": getattr(judge, "parse_failures", 0),
             "judge_served_models": dict(getattr(judge, "served_models", {})) or None,

@@ -422,3 +422,13 @@ def test_openai_judge_survives_output_limit_and_bad_items(tmp_path, monkeypatch)
     assert [x.relation for x in out] == ["same", "less", "same"]  # failed item -> conservative 'less'
     assert j.budget_raises == 1 and j.errors["BadRequestError"] == 1 and j.parse_failures == 1
     assert len(cache.read_text().splitlines()) == 2  # the failed item is not cached, a re-run retries it
+
+
+def test_judge_prompt_examples_are_balanced_across_languages():
+    from jaldi.labels.real_judge import PROMPT
+
+    ex = [ln for ln in PROMPT.splitlines() if ln.startswith("PARTIAL: \"") and "->" in ln]
+    rels = [ln.rsplit('"relation": "', 1)[1].split('"')[0] for ln in ex]
+    assert len(ex) == 9 and all(rels.count(r) == 3 for r in ("same", "less", "conflict"))
+    deva = [ln for ln in ex if any("\u0900" <= ch <= "\u097f" for ch in ln)]
+    assert len(deva) == 3 and sorted(ln.rsplit('"relation": "', 1)[1][:4] for ln in deva) == ["conf", "less", "same"]

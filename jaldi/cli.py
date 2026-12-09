@@ -258,6 +258,9 @@ def cmd_real_label(cfg: Config, args) -> None:
     from .eval.real_m1 import real_m1
     from .labels.real_judge import build_real_labels
 
+    from .labels.real_judge import PROMPT, PROMPT_VERSION
+
+    (cfg.results / f"judge_prompt_{PROMPT_VERSION}.txt").write_text(PROMPT, encoding="utf-8")  # paper appendix
     judge = _judge(args, cfg)
     labels = cfg.data / _tagged("labels.jsonl", None if args.judge == "count" else args.tag)
     if args.judge == "count":
