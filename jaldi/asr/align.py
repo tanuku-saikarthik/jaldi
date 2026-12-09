@@ -90,14 +90,24 @@ class CTCAligner:
 
     def __init__(self, model_id: str, upper: bool = False, device: str | None = None):
         import torch  # noqa: PLC0415
-        from transformers import AutoModelForCTC, AutoProcessor  # noqa: PLC0415
+        from transformers import (  # noqa: PLC0415
+            AutoModelForCTC,
+            Wav2Vec2CTCTokenizer,
+            Wav2Vec2FeatureExtractor,
+        )
 
         self.torch = torch
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
-        self.proc = AutoProcessor.from_pretrained(model_id)
+        # Load tokenizer and feature extractor directly: some repos (e.g. ai4bharat/indicwav2vec-hindi) declare a
+        # processor with an n-gram LM (pyctcdecode + kenlm) that alignment does not need.
+        self.tok = Wav2Vec2CTCTokenizer.from_pretrained(model_id)
+        try:
+            self.fe = Wav2Vec2FeatureExtractor.from_pretrained(model_id)
+        except OSError:
+            self.fe = Wav2Vec2FeatureExtractor(sampling_rate=16000, do_normalize=True, return_attention_mask=False)
         self.model = AutoModelForCTC.from_pretrained(model_id).to(self.device).eval()
-        self.vocab = self.proc.tokenizer.get_vocab()
-        self.blank = self.proc.tokenizer.pad_token_id
+        self.vocab = self.tok.get_vocab()
+        self.blank = self.tok.pad_token_id
         self.sep = self.vocab.get("|")
         self.upper = upper
         self.model_id = model_id
@@ -115,7 +125,7 @@ class CTCAligner:
         return tgt, owner
 
     def align(self, wav: np.ndarray, words: list[str]) -> tuple[list[tuple[str, float, float]] | None, dict]:
-        x = self.proc(wav, sampling_rate=16000, return_tensors="pt").input_values.to(self.device)
+        x = self.fe(wav, sampling_rate=16000, return_tensors="pt").input_values.to(self.device)
         with self.torch.no_grad():
             logits = self.model(x).logits[0].float()
         logp = self.torch.log_softmax(logits, -1).cpu().numpy()
