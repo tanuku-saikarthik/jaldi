@@ -73,6 +73,8 @@ if step label; then
   if [ -z "${OPENAI_API_KEY:-}" ] || [ -z "${JUDGE_MODEL:-}" ]; then
     echo "== stopping: set OPENAI_API_KEY and JUDGE_MODEL, then re-run with FROM=label"; exit 0
   fi
+  echo "== completeness check of reference turns (drops cut-off segments, same rule for every language)"
+  $J real-complete --llm-model "$JUDGE_MODEL"
   for c in $CONDITIONS; do
     echo "== judge [$c]: $JUDGE_MODEL (all languages)"
     $J real-label --judge openai --llm-model "$JUDGE_MODEL" --partials "$c"

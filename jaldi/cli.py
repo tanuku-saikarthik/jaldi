@@ -295,6 +295,28 @@ def cmd_real_oracle(cfg: Config, args) -> None:
           f"{r['turns']} turns aligned, dropped {r['dropped']}")
 
 
+def cmd_real_complete(cfg: Config, args) -> None:
+    """Ask the judge model whether each reference transcript is a complete utterance (same rule for all languages)."""
+    from collections import Counter
+
+    from .io import write_jsonl
+    from .labels.real_judge import COMPLETE_PROMPT, COMPLETE_VERSION, CompletenessJudge
+
+    (cfg.results / f"complete_prompt_{COMPLETE_VERSION}.txt").write_text(COMPLETE_PROMPT, encoding="utf-8")
+    rows = read_jsonl(cfg.data / "manifest.jsonl")
+    j = CompletenessJudge(args.llm_model, str(cfg.data / "judge_cache_openai.jsonl"), args.workers)
+    ok = j.check([r["text"] for r in rows])
+    write_jsonl(cfg.data / "final_complete.jsonl", [{"id": r["id"], "lang": r["lang"], "complete": bool(c)}
+                                                    for r, c in zip(rows, ok, strict=True)])
+    by = Counter((r["lang"], bool(c)) for r, c in zip(rows, ok, strict=True))
+    res = {lg: {"complete": by[(lg, True)], "cut_off": by[(lg, False)],
+                "cut_off_share": round(by[(lg, False)] / max(1, by[(lg, True)] + by[(lg, False)]), 3)}
+           for lg in sorted({r["lang"] for r in rows})}
+    res["prompt_version"], res["parse_failures"] = COMPLETE_VERSION, j.parse_failures
+    write_json(cfg.results / "final_complete_meta.json", res)
+    print(json.dumps(res, indent=1))
+
+
 def cmd_real_label(cfg: Config, args) -> None:
     from .labels.real_judge import PROMPT, PROMPT_VERSION, build_real_labels
 
@@ -306,7 +328,8 @@ def cmd_real_label(cfg: Config, args) -> None:
     labels = cfg.data / _tagged("labels.jsonl", tag)
     if args.judge == "count":
         labels = cfg.data / _tagged("labels_dryrun.jsonl", tag)
-    meta = build_real_labels(str(cfg.data / "manifest.jsonl"), str(src), str(labels), judge, args.max_wer)
+    meta = build_real_labels(str(cfg.data / "manifest.jsonl"), str(src), str(labels), judge, args.max_wer,
+                             complete_path=str(cfg.data / "final_complete.jsonl"))
     meta["condition"] = args.partials
     if args.judge == "count":
         r = {"judge_calls": judge.n_calls, "prompt_chars": judge.prompt_chars,
@@ -430,6 +453,9 @@ def main(argv=None) -> None:
     p.add_argument("--aligner-en", default="facebook/wav2vec2-base-960h")
     p.add_argument("--aligner-hi", default="ai4bharat/indicwav2vec-hindi")
     p.add_argument("--min-score", type=float, default=-3.0, help="drop turns whose mean frame log-prob is lower")
+    p = sub.add_parser("real-complete", help="drop cut-off reference turns (same LLM check for every language)")
+    p.add_argument("--llm-model", required=True)
+    p.add_argument("--workers", type=int, default=8)
     p = sub.add_parser("real-label")
     p.add_argument("--judge", choices=["openai", "hf", "vllm", "lexical", "count"], default="openai",
                    help="count = dry run: number of judge calls and approx tokens, no API use")
@@ -465,7 +491,7 @@ def main(argv=None) -> None:
         "encoder": cmd_encoder, "train": cmd_train, "simulate": cmd_simulate,
         "report": cmd_report, "measure-ttr": cmd_measure_ttr, "all": cmd_all,
         "real-prepare": cmd_real_prepare, "real-partials": cmd_real_partials,
-        "real-label": cmd_real_label, "real-audit": cmd_real_audit, "real-m1": cmd_real_m1, "real-stable": cmd_real_stable, "real-peek": cmd_real_peek,
+        "real-label": cmd_real_label, "real-audit": cmd_real_audit, "real-m1": cmd_real_m1, "real-stable": cmd_real_stable, "real-peek": cmd_real_peek, "real-complete": cmd_real_complete,
         "real-oracle": cmd_real_oracle,
     }[args.cmd](cfg, args)
 

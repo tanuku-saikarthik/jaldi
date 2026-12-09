@@ -95,3 +95,13 @@ scenario-schema labeller with an open-domain judge.
 - Added condition A `oracle` (reference words timed by numpy CTC Viterbi over wav2vec2: EN
   facebook/wav2vec2-base-960h, HI ai4bharat/indicwav2vec-hindi [gated]) = the clean language test, and condition B
   `stable` (ASR partial minus its last word, the usual production fix). Same time grid as `asr`.
+
+### 2026-12-09 — Hindi pilot findings (IndicVoices) and fixes
+- IndicVoices hindi columns verified (normalized/verbatim/text, speaker_id, task_name, scenario, duration).
+- Samples: some rows are cut mid-sentence (segmentation by pause); "Commands"/"Shopping" tasks are read scripts
+  with mismatched labels; heuristic "Hinglish" = mostly "ok/thank you" fillers; transcripts carry <tags>.
+- Fixes: Conversation task only; single "hi" bucket with a per-turn codemix score; tags stripped, rows with
+  <unintelligible> dropped; new `real-complete` step: the judge model marks each reference turn complete vs
+  cut off (same prompt for every language) and cut-off turns are dropped from every condition.
+- Known asymmetry to report: EN = caller side only (SpokenWOZ agents are a small recurring pool, so including
+  them would break speaker-disjoint splits); HI Conversation rows include both parties (roles not annotated).

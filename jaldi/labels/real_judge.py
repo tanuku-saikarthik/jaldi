@@ -159,6 +159,16 @@ class OpenAIJudge:
     """
 
     kind = "openai"
+    pv = PROMPT_VERSION  # prompt version: part of every cache key
+
+    def _msgs(self, p: str, f: str) -> list[dict]:
+        return _messages(p, f)
+
+    def _parse(self, reply: str):
+        return parse_judgement(reply)
+
+    def _fallback(self):
+        return Judgement(False, "less")  # conservative: never "same", never counted as a flip
 
     def __init__(self, model: str, cache_path: str | None = None, workers: int = 8, max_retries: int = 6):
         from openai import OpenAI  # noqa: PLC0415
@@ -177,7 +187,7 @@ class OpenAIJudge:
 
             if Path(cache_path).exists():
                 for r in read_jsonl(cache_path):
-                    self.cache[(r["model"], r.get("prompt"), r["partial"], r["final"])] = r
+                    self.cache[(r["model"], r.get("prompt"), r["partial"], r["final"])] = r  # other prompts: ignored
 
     def _add_usage(self, u) -> None:
         """Token accounting from the API's own usage fields (real billing quantities, not estimates)."""
@@ -204,7 +214,7 @@ class OpenAIJudge:
     def _params(self) -> dict:
         # max_completion_tokens leaves room for hidden reasoning tokens on reasoning models; the JSON is ~15 tokens
         base = {"temperature": 0, "seed": 0, "max_completion_tokens": 400, "reasoning_effort": "low",
-                "response_format": {"type": "json_object"}, "prompt_cache_key": f"jaldi-judge-{PROMPT_VERSION}"}
+                "response_format": {"type": "json_object"}, "prompt_cache_key": f"jaldi-judge-{self.pv}"}
         return {k: v for k, v in base.items() if k not in self.dropped_params}
 
     def _call(self, p: str, f: str) -> dict:
@@ -217,9 +227,9 @@ class OpenAIJudge:
             if budget:
                 params["max_completion_tokens"] = budget
             try:
-                r = self.client.chat.completions.create(model=self.model, messages=_messages(p, f), **params)
+                r = self.client.chat.completions.create(model=self.model, messages=self._msgs(p, f), **params)
                 self._add_usage(getattr(r, "usage", None))
-                return {"model": self.model, "prompt": PROMPT_VERSION, "partial": p, "final": f, "reply": r.choices[0].message.content or "",
+                return {"model": self.model, "prompt": self.pv, "partial": p, "final": f, "reply": r.choices[0].message.content or "",
                         "served_model": r.model, "fingerprint": getattr(r, "system_fingerprint", None),
                         "params": sorted(params)}
             except Exception as e:
@@ -242,19 +252,19 @@ class OpenAIJudge:
                     print(f"[judge] giving up on one item after {name}: {msg[:160]}", flush=True)
                     with self.lock:
                         self.errors[name] += 1
-                    return {"model": self.model, "prompt": PROMPT_VERSION, "partial": p, "final": f, "reply": "", "error": f"{name}: {msg[:300]}"}
+                    return {"model": self.model, "prompt": self.pv, "partial": p, "final": f, "reply": "", "error": f"{name}: {msg[:300]}"}
                 print(f"[judge] retry {attempt} after {name}: {msg[:120]}", flush=True)
                 time.sleep(min(60, 2 ** attempt * 2))
 
     def batch(self, pairs: list[tuple[str, str]]) -> list[Judgement]:
         from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
 
-        todo = [(p, f) for p, f in pairs if (self.model, PROMPT_VERSION, p, f) not in self.cache]
+        todo = [(p, f) for p, f in pairs if (self.model, self.pv, p, f) not in self.cache]
         print(f"[judge] {len(pairs)} pairs, {len(pairs) - len(todo)} cached, {len(todo)} API calls", flush=True)
         if todo:
             with ThreadPoolExecutor(self.workers) as ex:
                 for k, r in enumerate(ex.map(lambda pf: self._call(*pf), todo), 1):
-                    self.cache[(self.model, PROMPT_VERSION, r["partial"], r["final"])] = r
+                    self.cache[(self.model, self.pv, r["partial"], r["final"])] = r
                     if self.cache_path and "error" not in r:
                         with open(self.cache_path, "a", encoding="utf-8") as fh:
                             fh.write(json.dumps(r, ensure_ascii=False) + "\n")
@@ -265,15 +275,62 @@ class OpenAIJudge:
                               f"out={u['output']} (reasoning {u['reasoning']})", flush=True)
         res = []
         for p, f in pairs:
-            r = self.cache[(self.model, PROMPT_VERSION, p, f)]
+            r = self.cache[(self.model, self.pv, p, f)]
             self.served_models[r.get("served_model")] += 1
             self.fingerprints[r.get("fingerprint")] += 1
-            j = parse_judgement(r["reply"])
+            j = self._parse(r["reply"])
             if j is None:
                 self.parse_failures += 1
-                j = Judgement(False, "less")
+                j = self._fallback()
             res.append(j)
         return res
+
+
+COMPLETE_PROMPT = """You check transcripts of single speaker turns taken from recorded phone conversations
+(English, Hindi in Devanagari or romanized, or mixed Hindi-English).
+
+Decide whether the TEXT is a complete utterance or was cut off in the middle.
+- complete: a finished sentence, question, request or answer, including short ones
+  ("okay", "yes please", "thank you", "हाँ ठीक है", "जी बताइए").
+- cut off: it stops mid-word or mid-sentence, e.g. it ends on a preposition or postposition (to, for, ko,
+  ke liye, se, ki, का, के, की), a conjunction (and, but, aur, लेकिन, कि), an article or number word that
+  needs a noun ("a", "the", "एक"), or a phrase still waiting for its verb.
+Judge the ending only; disfluencies, repetitions and grammar mistakes in the middle are fine.
+
+Reply with one JSON object only: {"complete_utterance": true|false}.
+"""
+COMPLETE_VERSION = __import__("hashlib").sha256(COMPLETE_PROMPT.encode()).hexdigest()[:10]
+
+
+def parse_complete(text: str) -> bool | None:
+    for m in _JSON.finditer(text or ""):
+        try:
+            v = json.loads(m.group(0)).get("complete_utterance")
+        except (json.JSONDecodeError, AttributeError):
+            continue
+        if isinstance(v, bool):
+            return v
+    return None
+
+
+class CompletenessJudge(OpenAIJudge):
+    """Same API settings and cache as the main judge, different question: is the FINAL text itself complete?
+    Applied identically to every language, so cut-off reference segments are removed symmetrically."""
+
+    kind = "openai-complete"
+    pv = COMPLETE_VERSION
+
+    def _msgs(self, p: str, f: str) -> list[dict]:
+        return [{"role": "system", "content": COMPLETE_PROMPT}, {"role": "user", "content": f'TEXT: "{p}"'}]
+
+    def _parse(self, reply: str):
+        return parse_complete(reply)
+
+    def _fallback(self):
+        return True  # unreadable reply: keep the turn (counted in parse_failures)
+
+    def check(self, texts: list[str]) -> list[bool]:
+        return self.batch([(t, "") for t in texts])
 
 
 class HFJudge:
@@ -382,13 +439,20 @@ def _wer(ref: str, hyp: str) -> float:
 
 
 def build_real_labels(manifest_path: str, partials_path: str, out_path: str, judge,
-                      max_wer: float = 0.6, min_partials: int = 2) -> dict:
+                      max_wer: float = 0.6, min_partials: int = 2, complete_path: str | None = None) -> dict:
     """labels.jsonl in the same schema the feature / model / simulation stages already read."""
     man = {r["id"]: r for r in read_jsonl(manifest_path)}
     turns = read_jsonl(partials_path)
     kept, dropped = [], Counter()
+    from pathlib import Path  # noqa: PLC0415
+
+    complete = ({r["id"]: r["complete"] for r in read_jsonl(complete_path)}
+                if complete_path and Path(complete_path).exists() else {})
     for t in turns:
         m = man[t["id"]]
+        if complete.get(t["id"]) is False:
+            dropped[f"final_cut_off_{m['lang']}"] += 1
+            continue
         wer = _wer(m["text"], t.get("full_clip_text", t["final_text"]))
         if wer > max_wer:
             dropped["wer_above_max"] += 1

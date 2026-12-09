@@ -497,3 +497,34 @@ def test_stable_partials_drop_the_last_word_except_at_end(tmp_path):
     r = stable_partials(str(tmp_path / "p.jsonl"), str(tmp_path / "s.jsonl"))
     out = read_jsonl(tmp_path / "s.jsonl")[0]["partials"]
     assert [p["text"] for p in out] == ["find an", "find an expensive one"] and r["partials_dropped_empty"] == 1
+
+
+def test_completeness_judge_and_cut_off_turns_are_dropped(tmp_path, monkeypatch):
+    import types
+
+    class _Completions:
+        def create(self, model, messages, **kw):
+            assert "complete utterance" in messages[0]["content"]
+            cut = messages[-1]["content"].rstrip('"').endswith(" एक")
+            msg = types.SimpleNamespace(content=f'{{"complete_utterance": {"false" if cut else "true"}}}')
+            return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg)], model=model, system_fingerprint=None)
+
+    class _Client:
+        chat = types.SimpleNamespace(completions=_Completions())
+
+    monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(OpenAI=_Client))
+    from jaldi.labels.real_judge import CompletenessJudge
+
+    j = CompletenessJudge("m", str(tmp_path / "c.jsonl"), workers=2)
+    assert j.check(["कितना बड़ा रूम है", "आर सी बुक का कॉपी भेज दो एक"]) == [True, False]
+
+    man = [{"id": "a", "lang": "hi", "text": "x y z", "split": "train", "speaker": "s"},
+           {"id": "b", "lang": "hi", "text": "x y z", "split": "train", "speaker": "s"}]
+    parts = [{"id": i, "eot_ms": 1000, "speech_end_ms": 500, "final_text": "x y z", "full_clip_text": "x y z",
+              "partials": [{"t_ms": 200, "text": "x"}, {"t_ms": 1000, "text": "x y z"}]} for i in "ab"]
+    (tmp_path / "m.jsonl").write_text("\n".join(json.dumps(r) for r in man))
+    (tmp_path / "p.jsonl").write_text("\n".join(json.dumps(r) for r in parts))
+    (tmp_path / "fc.jsonl").write_text(json.dumps({"id": "b", "lang": "hi", "complete": False}))
+    meta = build_real_labels(str(tmp_path / "m.jsonl"), str(tmp_path / "p.jsonl"), str(tmp_path / "l.jsonl"),
+                             LexicalJudge(), complete_path=str(tmp_path / "fc.jsonl"))
+    assert meta["n_turns"] == 1 and meta["dropped"] == {"final_cut_off_hi": 1}

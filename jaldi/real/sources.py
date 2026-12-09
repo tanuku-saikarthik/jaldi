@@ -17,6 +17,7 @@ import hashlib
 import io
 import json
 import random
+import re
 from collections import Counter
 from pathlib import Path
 
@@ -32,11 +33,14 @@ PRESETS = {
     "indicvoices-hi": {
         "dataset": "ai4bharat/IndicVoices", "config": "hindi", "split": "valid",
         "audio": "audio_filepath", "text": ["normalized", "text", "verbatim"],  # standard spelling (checked 2026-12-09)
-        "speaker": "speaker_id", "task": "task_name", "duration": "duration", "lang": None,
-        # Task-like and conversational speech only; monologues (Extempore topics, read Wikipedia) excluded.
-        # Substring match on task_name; every kept turn records its task so results can be split by it.
-        "tasks": ["Conversation", "Commands", "Booking", "Shopping"],
-        "primary_lang": "hi",  # stop when this bucket is full; hinglish is collected best-effort (~3% of rows)
+        "speaker": "speaker_id", "task": "task_name", "duration": "duration",
+        # Spontaneous role-play conversations only (closest to SpokenWOZ's role-play calls). The pilot showed the
+        # "Commands"/"Shopping" tasks are read-out scripts with mismatched labels, so they are excluded.
+        "tasks": ["Conversation"],
+        # One language bucket. The transcript heuristic tagged mostly "ok / thank you" fillers as Hinglish, so
+        # code-mixing is kept as a per-turn score ("codemix") for analysis instead of a separate bucket.
+        "lang": "hi",
+        "drop_if": ["<unintelligible>"],  # the reference itself is uncertain there
     },
     "custom-hf": {},
 }
@@ -49,6 +53,18 @@ def hinglish_share(text: str) -> float:
         return 0.0
     eng = sum(1 for t in toks if (t in DEVANAGARI_ENGLISH) or (t.isascii() and t.isalpha()))
     return eng / len(toks)
+
+
+_TAG = re.compile(r"<[^<>]*>")
+
+
+def clean_transcript(text: str) -> str:
+    """Drop annotation tags such as <noise>, <breathing>, <uhh> and collapse spaces."""
+    return " ".join(_TAG.sub(" ", text or "").split())
+
+
+def codemix_score(text: str) -> float:
+    return round(max(codemix_index(text), hinglish_share(text)), 3)
 
 
 def tag_hindi_lang(text: str, threshold: float = 0.12) -> str:
@@ -132,7 +148,7 @@ def prepare_hf(preset: str, out_dir: str, per_lang: int, seed: int = 13, min_s: 
     rows, audio = [], {}
     max_per_speaker = max(3, per_lang // 40)  # many speakers, none dominating
     tasks = tasks or spec.get("tasks")
-    primary = lang or spec.get("primary_lang")
+    primary = lang or spec.get("lang") or spec.get("primary_lang")
     for n, row in enumerate(ds):
         full = [primary] if primary else ["hi", "hinglish"]
         if n >= scan_limit or all(kept[k] >= per_lang for k in full):
@@ -145,7 +161,10 @@ def prepare_hf(preset: str, out_dir: str, per_lang: int, seed: int = 13, min_s: 
         dur = float(row.get(spec.get("duration") or "", 0) or 0)
         if dur and not (min_s <= dur <= max_s):
             continue
-        text = str(_pick(row, spec["text"], "transcript")).strip()
+        raw = str(_pick(row, spec["text"], "transcript"))
+        if any(d in raw for d in spec.get("drop_if", [])):
+            continue
+        text = clean_transcript(raw)
         if len(tokens(text)) < 3:
             continue
         tag = lang or spec.get("lang") or tag_hindi_lang(text)
@@ -157,7 +176,7 @@ def prepare_hf(preset: str, out_dir: str, per_lang: int, seed: int = 13, min_s: 
             continue
         rid = f"{preset}-{n:07d}"
         rows.append({"id": rid, "lang": tag, "speaker": f"{preset}:{spk}", "text": text,
-                     "dataset": preset, "task": task or "open"})
+                     "dataset": preset, "task": task or "open", "codemix": codemix_score(text)})
         audio[rid] = (x, sr)
         kept[tag] += 1
         per_speaker[(tag, spk)] += 1
