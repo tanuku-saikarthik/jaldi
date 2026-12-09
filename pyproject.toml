@@ -31,6 +31,7 @@ gpu = [
   "huggingface_hub",
   "accelerate",
   "datasets",
+  "torchcodec",  # datasets needs it to read audio columns
   "scipy",
 ]
 labels = ["vllm"]
