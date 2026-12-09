@@ -391,7 +391,7 @@ def prepare_spokenwoz_rows(rows_iter, ann: dict, out_dir: str, per_lang: int = 1
             break
     man = finalize(rows, Path(out_dir) / "wav", audio, channel_8k, seed)
     return _write_manifest(man, out_dir, {**(extra or {}), "dialogues_seen": len(seen),
-                                          "dialogues_without_annotation": no_ann, "layout": "unverified"})
+                                          "dialogues_without_annotation": no_ann, "layout": "log[i].words: Word/BeginTime/EndTime(ms); user = even turns"})
 
 
 DEFAULT_ANN = "hf:ssz1111/SpokenWOZ-Train-Text"

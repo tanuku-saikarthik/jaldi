@@ -42,8 +42,13 @@ echo "== env B: judge + features + models + simulation"
 mkenv .venv-llm ".[gpu,labels]"
 $J real-label --judge llm --llm-model "${LLM:-Qwen/Qwen2.5-7B-Instruct}"
 $J real-audit --n 60
-$J features
-$J train
-$J simulate
+# Models need speakers in train, val and test. A small smoke run (few dialogues) can miss a split by chance.
+if python -c "import json,sys; s={json.loads(l)['split'] for l in open('$DATA/manifest.jsonl')}; sys.exit(0 if {'train','val','test'}<=s else 1)"; then
+  $J features
+  $J train
+  $J simulate
+else
+  echo "== skipping features/train/simulate: manifest lacks a train/val/test split (too few speakers). M1 + audit are done; use a larger N."
+fi
 deactivate
 echo "done. Commit $RES/*.json; fill $DATA/judge_audit.csv (human_relation) and run: $J real-audit --score $DATA/judge_audit.csv"
