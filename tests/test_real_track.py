@@ -528,3 +528,26 @@ def test_completeness_judge_and_cut_off_turns_are_dropped(tmp_path, monkeypatch)
     meta = build_real_labels(str(tmp_path / "m.jsonl"), str(tmp_path / "p.jsonl"), str(tmp_path / "l.jsonl"),
                              LexicalJudge(), complete_path=str(tmp_path / "fc.jsonl"))
     assert meta["n_turns"] == 1 and meta["dropped"] == {"final_cut_off_hi": 1}
+
+
+def test_openai_judge_retries_empty_reply_with_bigger_budget(tmp_path, monkeypatch):
+    import types
+
+    budgets = []
+
+    class _Completions:
+        def create(self, model, messages, **kw):
+            budgets.append(kw["max_completion_tokens"])
+            text = "" if kw["max_completion_tokens"] < 4000 else '{"complete": true, "relation": "conflict"}'
+            msg = types.SimpleNamespace(content=text)
+            return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg)], model=model, system_fingerprint=None)
+
+    class _Client:
+        chat = types.SimpleNamespace(completions=_Completions())
+
+    monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(OpenAI=_Client))
+    from jaldi.labels.real_judge import OpenAIJudge
+
+    j = OpenAIJudge("m", str(tmp_path / "c.jsonl"), workers=1)
+    assert [x.relation for x in j.batch([("a b", "a b c")])] == ["conflict"]
+    assert budgets == [400, 4000] and j.parse_failures == 0 and j.budget_raises == 1

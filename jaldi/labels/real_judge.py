@@ -187,6 +187,8 @@ class OpenAIJudge:
 
             if Path(cache_path).exists():
                 for r in read_jsonl(cache_path):
+                    if self._parse(r.get("reply", "")) is None:
+                        continue  # unreadable reply (e.g. empty after hidden reasoning): ask again
                     self.cache[(r["model"], r.get("prompt"), r["partial"], r["final"])] = r  # other prompts: ignored
 
     def _add_usage(self, u) -> None:
@@ -229,7 +231,14 @@ class OpenAIJudge:
             try:
                 r = self.client.chat.completions.create(model=self.model, messages=self._msgs(p, f), **params)
                 self._add_usage(getattr(r, "usage", None))
-                return {"model": self.model, "prompt": self.pv, "partial": p, "final": f, "reply": r.choices[0].message.content or "",
+                content = r.choices[0].message.content or ""
+                if self._parse(content) is None and budget != 4000:
+                    # empty or cut reply: hidden reasoning used the budget without raising; retry with more room
+                    budget = 4000
+                    with self.lock:
+                        self.budget_raises += 1
+                    continue
+                return {"model": self.model, "prompt": self.pv, "partial": p, "final": f, "reply": content,
                         "served_model": r.model, "fingerprint": getattr(r, "system_fingerprint", None),
                         "params": sorted(params)}
             except Exception as e:
