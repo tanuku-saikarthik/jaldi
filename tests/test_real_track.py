@@ -292,3 +292,25 @@ def test_hf_spec_downloads_data_json(tmp_path, monkeypatch):
     ann = S.load_spokenwoz_annotations(S.DEFAULT_ANN)
     assert "MUL0001" in ann and seen == {"repo": "ssz1111/SpokenWOZ-Train-Text", "name": "data.json",
                                          "repo_type": "dataset"}
+
+
+def test_spokenwoz_real_layout_capitalised_keys_ms_and_unreliable_channel_id():
+    """Layout seen on MUL0003: Word/BeginTime/EndTime in ms, ChannelId 0 on both speakers' first words."""
+    def w(word, b, e):
+        return {"Word": word, "BeginTime": b, "EndTime": e, "ChannelId": 0, "Word_index": 0}
+
+    dlg = {"goal": {}, "log": [
+        {"text": "i need a table", "words": [w("i", 240, 400), w("need", 420, 700), w("a", 720, 800),
+                                              w("table", 820, 1300)]},
+        {"text": "sure", "words": [w("sure", 2780, 3300), w("thing", 3320, 3700)]},
+    ]}
+    t = S.spokenwoz_turns(dlg)
+    assert [x["text"] for x in t] == ["i need a table"] and t[0]["start_ms"] == 240 and t[0]["end_ms"] == 1300
+    assert [x["text"] for x in S.spokenwoz_turns(dlg, parity=1)] == ["sure thing"]
+    sr = 8000
+    x = np.zeros((sr * 5, 2), np.float32)
+    x[int(0.24 * sr):int(1.3 * sr), 1] = 0.5   # user speaks on audio channel 1
+    x[int(2.78 * sr):int(3.7 * sr), 0] = 0.5   # agent on channel 0
+    rows, audio = S.cut_spokenwoz_turns("MUL0003", dlg, x, sr, min_s=0.5, max_s=15.0)
+    assert len(rows) == 1 and rows[0]["speaker"] == "spokenwoz:MUL0003:1"
+    assert float(np.abs(audio[rows[0]["id"]][0]).max()) > 0.4

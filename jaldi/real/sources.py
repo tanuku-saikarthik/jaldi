@@ -229,43 +229,56 @@ def describe_dialogue(dlg) -> str:
     return "\n".join("[spokenwoz][debug] " + ln for ln in out)
 
 
-def spokenwoz_turns(dialogue: dict, user_channel: int | None = None, gap_ms: float = 700.0) -> list[dict]:
-    """Split one SpokenWOZ dialogue json into user turns from per-word timestamps.
+def _wget(w: dict, *names: str):
+    """Value of the first present key, ignoring case and underscores ('BeginTime' == 'begin_time')."""
+    flat = {str(k).lower().replace("_", ""): v for k, v in w.items()}
+    for n in names:
+        v = flat.get(n)
+        if v not in (None, ""):
+            return v
+    return None
 
-    Layout per the dataset card: log[turn]["words"] = [{<word key>, begin_time, end_time, channel_id,
-    word_index}]. The card writes the word key as a template, so "word" / "text" / "word_context" /
-    "content" are all accepted. Times may be numbers or strings, in seconds or ms (detected from magnitude).
-    The user channel is the majority channel in even-indexed turns (MultiWOZ convention: user speaks
-    first); UNVERIFIED on the real data. Words on that channel are merged into one turn until a
-    silence of gap_ms. Returns [{start_ms, end_ms, text, channel}].
-    """
-    words, even_votes = [], {}
+
+def _dialogue_words(dialogue: dict) -> list[tuple]:
+    """All words as (turn_index, begin_ms, end_ms, text, channel_id). Seconds vs ms detected from magnitude."""
+    words = []
     for i, turn in enumerate(_log_turns(dialogue)):
         for w in turn.get("words", []) or []:
-            tx = next((w[k] for k in ("word", "text", "word_context", "content") if w.get(k) not in (None, "")),
-                      None)
-            b, e = _num(w.get("begin_time")), _num(w.get("end_time"))
-            if tx is None or b is None or e is None:
+            tx = _wget(w, "word", "text", "wordcontext", "content")
+            bt, et = _num(_wget(w, "begintime")), _num(_wget(w, "endtime"))
+            if tx is None or bt is None or et is None:
                 continue
-            ch = int(float(w.get("channel_id", 0) or 0))
-            words.append((b, e, str(tx), ch))
-            if i % 2 == 0:
-                even_votes[ch] = even_votes.get(ch, 0) + 1
+            ch = int(float(_wget(w, "channelid") or 0))
+            words.append((i, bt, et, str(tx), ch))
     if not words:
         return []
-    scale = 1.0 if max(w[1] for w in words) > 3600 else 1000.0  # seconds -> ms
-    words = [(b * scale, e * scale, t, c) for b, e, t, c in words]
-    if user_channel is None:
-        user_channel = max(even_votes, key=even_votes.get) if even_votes else words[0][3]
-    words = sorted((w for w in words if w[3] == user_channel), key=lambda w: w[0])
-    turns, cur = [], None
-    for b, e, t, c in words:
+    scale = 1.0 if max(w[2] for w in words) > 3600 else 1000.0  # seconds -> ms
+    return [(i, b * scale, e * scale, t, c) for i, b, e, t, c in words]
+
+
+def spokenwoz_turns(dialogue: dict, gap_ms: float = 700.0, parity: int = 0) -> list[dict]:
+    """Split one SpokenWOZ dialogue json into the user's turns from per-word timestamps.
+
+    Real layout (checked on MUL0003): log is a list; log[i]["words"] = [{Word, BeginTime, EndTime (ms),
+    ChannelId, Word_index}]. ChannelId is NOT reliable for speaker identity (turns 0 and 1 both showed 0),
+    so the speaker is the turn parity: even log turns are the user (MultiWOZ convention, the user speaks
+    first; confirmed on MUL0003: log[0] = "hello is this customer service center"). parity=1 gives the agent.
+    Words of those turns are merged until a silence of gap_ms. Returns [{start_ms, end_ms, text, channel}]
+    where channel is the majority ChannelId (only a fallback; the audio channel is picked by energy).
+    """
+    turns, cur, votes = [], None, {}
+    for _i, b, e, t, c in sorted((w for w in _dialogue_words(dialogue) if w[0] % 2 == parity),
+                                key=lambda w: w[1]):
+        votes[c] = votes.get(c, 0) + 1
         if cur and b - cur["end_ms"] <= gap_ms:
             cur["end_ms"] = max(cur["end_ms"], e)
             cur["text"] += " " + t
         else:
             cur = {"start_ms": b, "end_ms": e, "text": t, "channel": c}
             turns.append(cur)
+    top = max(votes, key=votes.get) if votes else 0
+    for t in turns:
+        t["channel"] = top
     return turns
 
 
@@ -288,20 +301,39 @@ def decode_audio_multi(a) -> tuple[np.ndarray, int]:
     return sf.read(a["path"] if isinstance(a, dict) else a, dtype="float32")
 
 
+def _rms(seg: np.ndarray) -> float:
+    return float(np.sqrt(np.mean(np.square(seg)))) if len(seg) else 0.0
+
+
+def pick_user_channel(x: np.ndarray, sr: int, user: list[dict], agent: list[dict], fallback: int = 0) -> int:
+    """Audio channel that is louder during user speech than during agent speech (stereo, one speaker per channel)."""
+    if x.ndim == 1 or x.shape[1] < 2 or not user:
+        return 0 if x.ndim == 1 else min(fallback, x.shape[1] - 1)
+
+    def spans(ts):
+        return [(int(t["start_ms"] / 1000 * sr), int(t["end_ms"] / 1000 * sr)) for t in ts]
+
+    score = []
+    for ch in range(x.shape[1]):
+        u = np.mean([_rms(x[a:b, ch]) for a, b in spans(user)])
+        g = np.mean([_rms(x[a:b, ch]) for a, b in spans(agent)]) if agent else 0.0
+        score.append(u - g)
+    return int(np.argmax(score))
+
+
 def cut_spokenwoz_turns(did: str, dlg: dict, x: np.ndarray, sr: int, min_s: float, max_s: float):
     """User turns of one dialogue -> (manifest rows, {id: (audio, sr)}). Cuts the user's own channel."""
     rows, audio = [], {}
-    for k, t in enumerate(spokenwoz_turns(dlg)):
+    user = spokenwoz_turns(dlg)
+    uch = pick_user_channel(x, sr, user, spokenwoz_turns(dlg, parity=1), user[0]["channel"] if user else 0)
+    for k, t in enumerate(user):
         dur = (t["end_ms"] - t["start_ms"]) / 1000
         if not (min_s <= dur <= max_s) or len(tokens(t["text"])) < 3:
             continue
-        if x.ndim > 1:
-            ch = x[:, t["channel"]] if t["channel"] < x.shape[1] else x.mean(axis=1)
-        else:
-            ch = x
+        ch = x[:, uch] if x.ndim > 1 else x
         seg = ch[int(t["start_ms"] / 1000 * sr): int(t["end_ms"] / 1000 * sr)]
         rid = f"spokenwoz-{did}-{k:03d}"
-        rows.append({"id": rid, "lang": "en", "speaker": f"spokenwoz:{did}:{t['channel']}",
+        rows.append({"id": rid, "lang": "en", "speaker": f"spokenwoz:{did}:{uch}",
                      "text": t["text"], "dataset": "spokenwoz", "task": "booking"})
         audio[rid] = (seg.astype(np.float32), sr)
     return rows, audio
