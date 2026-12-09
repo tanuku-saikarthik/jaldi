@@ -91,7 +91,7 @@ if step audit; then
   [[ " $CONDITIONS " == *" asr "* ]] && $J real-audit --n 50
 fi
 
-if step models; then
+if step models && [ -z "${SKIP_MODELS:-}" ]; then
   # Models need speakers in train, val and test. A small smoke run (few dialogues) can miss a split by chance.
   if python -c "import json,sys; s={json.loads(l)['split'] for l in open('$DATA/manifest.jsonl')}; sys.exit(0 if {'train','val','test'}<=s else 1)"; then
     echo "== features / models / simulation"
