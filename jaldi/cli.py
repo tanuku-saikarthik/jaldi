@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from pathlib import Path
 import sys
 from collections import Counter
 
@@ -267,6 +268,7 @@ def cmd_real_label(cfg: Config, args) -> None:
                              str(labels), judge, args.max_wer)
     if args.judge == "count":
         r = {"judge_calls": judge.n_calls, "prompt_chars": judge.prompt_chars,
+             "shared_prefix_chars": getattr(judge, "prefix_chars", None),
              "approx_input_tokens": judge.prompt_chars // 4, "approx_output_tokens": judge.n_calls * 20,
              "turns": meta["n_turns"]}
         write_json(cfg.results / "judge_dryrun.json", r)
@@ -293,7 +295,13 @@ def cmd_real_audit(cfg: Config, args) -> None:
         print(json.dumps(r, indent=1))
     else:
         out = args.out or str(cfg.data / _tagged("judge_audit.csv", args.tag))
+        from .labels.real_judge import GUIDELINES, PROMPT_VERSION
+
         n = export_audit(str(cfg.data / _tagged("labels.jsonl", args.tag)), out, args.n)
+        guide = Path(out).with_name(f"annotation_guidelines_{PROMPT_VERSION}.md")
+        guide.write_text("# Annotation guidelines (identical to the judge's instructions)\n\n```\n"
+                         + GUIDELINES.split("Reply with one JSON")[0].strip() + "\n```\n", encoding="utf-8")
+        print(f"guidelines for annotators: {guide}")
         print(f"wrote {n} rows to {out} (blind: no judge labels; the key is in {out}.key.json, do not open it "
               "before labelling). Fill human_relation (same|less|conflict) and human_complete (1|0), "
               "then run again with --score FILE")

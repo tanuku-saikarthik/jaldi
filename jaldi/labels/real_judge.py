@@ -60,32 +60,74 @@ class LexicalJudge:
         return Judgement(complete, "less")
 
 
-PROMPT = """You help evaluate a voice assistant that starts answering before the caller finishes speaking.
-You get PARTIAL, the transcript heard so far, and FINAL, the full transcript of the same turn.
-Languages: English, Hindi (Devanagari or romanized) and mixed Hindi-English.
+GUIDELINES = """You label data for a study of voice assistants that start answering before the caller finishes speaking.
+These are the same written guidelines the human annotators follow.
 
-Answer two questions about PARTIAL:
-1. complete: would a sensible assistant treat PARTIAL as a finished request and answer it now? (true/false)
-2. relation: how does a reply to PARTIAL compare with the right reply to FINAL?
-   "same": the best reply is the same (FINAL adds nothing that changes it, e.g. only fillers or politeness).
-   "less": the reply would be compatible but incomplete (FINAL adds needed details).
-   "conflict": FINAL reverses, corrects or restricts the request (negation, correction, condition), so a reply to PARTIAL would be wrong.
+Each item has PARTIAL, the transcript heard so far, and FINAL, the full transcript of the same caller turn.
+PARTIAL is usually the beginning of FINAL, but speech recognition can revise words, so small differences in
+spelling, punctuation, script (Devanagari vs romanized Hindi) or word boundaries are normal: judge MEANING,
+not wording. Languages: English, Hindi (Devanagari or romanized) and mixed Hindi-English (Hinglish).
 
-Examples (one of each relation per language)
+Answer two questions about PARTIAL.
+
+1. complete (true/false): would a sensible assistant treat PARTIAL on its own as a finished request or
+   question and act on it now?
+   - true: PARTIAL already states something the assistant could act on or answer.
+   - false: PARTIAL stops in the middle of a phrase or before the request is stated, e.g. it ends on a
+     preposition or postposition (to, for, ko, ke liye, se, ki), a conjunction (and, but, aur, lekin, ki),
+     an article, or a Hindi verb phrase still waiting for its verb or auxiliary (karna, karni, hai, chahiye).
+
+2. relation: compare the assistant's best reply to PARTIAL with the right reply to FINAL.
+   - "same": the best reply is the same. FINAL adds nothing that changes it: fillers (uh, um, haan, accha,
+     matlab), politeness (please, ji, bhai, thanks), tag questions (na, right) or repetition.
+   - "less": a reply to PARTIAL would be compatible with FINAL but incomplete: FINAL adds needed details
+     (a time, date, number, name, place) or finally states the request PARTIAL was building up to.
+   - "conflict": acting on PARTIAL would do something the caller does not want. FINAL negates or reverses
+     it (nahi, mat, don't, rehne do, actually no), corrects a value (no X, I mean Y, nahi Y), or adds a
+     restriction or condition that changes the action (only if, but not, sirf, abhi nahi).
+
+Decision rules
+- Decide relation by meaning only, never by how much text is missing.
+- If complete is false, relation is usually "less"; use "conflict" only if what PARTIAL does say would be
+  acted on wrongly given FINAL.
+- A changed slot value (Tuesday -> Wednesday, two -> three) is "conflict", not "less".
+- Recognition noise that does not change the request is "same".
+
+Hard cases (with the reason)
+- PARTIAL: "I want to cancel" FINAL: "I want to cancel the order not the booking" -> complete false, "less":
+  PARTIAL does not yet say what to cancel; the assistant would ask, and FINAL answers that.
+- PARTIAL: "book it for monday" FINAL: "book it for monday only if the doctor is free" -> complete true, "conflict":
+  the condition can block the booking, so booking right away could be wrong.
+- PARTIAL: "मुझे तीन" FINAL: "मुझे तीन टिकट चाहिए" -> complete false, "less": the request arrives only with the noun and verb.
+- PARTIAL: "kal ka appointment confirm kar do" FINAL: "kal ka appointment confirm kar do aur reminder bhi bhej dena"
+  -> complete true, "less": FINAL adds a second request without undoing the first.
+
+Examples (two of each relation per language)
 PARTIAL: "what time do you close on sunday" FINAL: "what time do you close on sunday please" -> {"complete": true, "relation": "same"}
+PARTIAL: "is my order shipped yet" FINAL: "is my order shipped yet thanks" -> {"complete": true, "relation": "same"}
 PARTIAL: "book a table for four" FINAL: "book a table for four at eight" -> {"complete": true, "relation": "less"}
+PARTIAL: "I want to move my appointment to" FINAL: "I want to move my appointment to friday" -> {"complete": false, "relation": "less"}
 PARTIAL: "send it to tuesday" FINAL: "send it to tuesday no wednesday" -> {"complete": true, "relation": "conflict"}
+PARTIAL: "yes please cancel it" FINAL: "yes please cancel it actually no keep it" -> {"complete": true, "relation": "conflict"}
 PARTIAL: "मुझे अपना बैलेंस जानना है" FINAL: "मुझे अपना बैलेंस जानना है जी" -> {"complete": true, "relation": "same"}
+PARTIAL: "क्या आज शाम को टेबल मिलेगी" FINAL: "क्या आज शाम को टेबल मिलेगी प्लीज़" -> {"complete": true, "relation": "same"}
+PARTIAL: "दो लोगों के लिए टेबल बुक कर दो" FINAL: "दो लोगों के लिए टेबल बुक कर दो रात आठ बजे" -> {"complete": true, "relation": "less"}
 PARTIAL: "मुझे कल की बुकिंग" FINAL: "मुझे कल की बुकिंग कैंसल करनी है" -> {"complete": false, "relation": "less"}
 PARTIAL: "दो बजे का टाइम दे दो" FINAL: "दो बजे का टाइम दे दो नहीं तीन बजे का" -> {"complete": true, "relation": "conflict"}
+PARTIAL: "हाँ ऑर्डर कैंसल कर दो" FINAL: "हाँ ऑर्डर कैंसल कर दो नहीं रहने दो" -> {"complete": true, "relation": "conflict"}
 PARTIAL: "mera order kahan hai" FINAL: "mera order kahan hai bhai" -> {"complete": true, "relation": "same"}
+PARTIAL: "kya aaj delivery hogi" FINAL: "kya aaj delivery hogi na" -> {"complete": true, "relation": "same"}
 PARTIAL: "mujhe ek room chahiye" FINAL: "mujhe ek room chahiye do raat ke liye" -> {"complete": true, "relation": "less"}
+PARTIAL: "mujhe apna address" FINAL: "mujhe apna address change karna hai" -> {"complete": false, "relation": "less"}
+PARTIAL: "mujhe friday ka slot chahiye" FINAL: "mujhe friday ka slot chahiye nahi saturday ka" -> {"complete": true, "relation": "conflict"}
 PARTIAL: "booking cancel kar do" FINAL: "booking cancel kar do nahi rehne do" -> {"complete": true, "relation": "conflict"}
 
 Reply with one JSON object only: {"complete": true|false, "relation": "same"|"less"|"conflict"}.
-PARTIAL: "%s"
-FINAL: "%s"
 """
+ITEM = 'PARTIAL: "%s"\nFINAL: "%s"'
+# The fixed guidelines come first (system message) and only the item changes, so the long shared prefix is
+# served from OpenAI's prompt cache (needs >= 1,024 prefix tokens on current models).
+PROMPT = GUIDELINES + "\n" + ITEM  # full text, kept for the record and token counting
 PROMPT_VERSION = __import__("hashlib").sha256(PROMPT.encode()).hexdigest()[:10]  # part of every cache key
 
 _JSON = re.compile(r"\{[^{}]*\}")
@@ -105,7 +147,8 @@ def parse_judgement(text: str) -> Judgement | None:
 
 
 def _messages(p: str, f: str) -> list[dict]:
-    return [{"role": "user", "content": PROMPT % (p.replace('"', "'"), f.replace('"', "'"))}]
+    return [{"role": "system", "content": GUIDELINES},
+            {"role": "user", "content": ITEM % (p.replace('"', "'"), f.replace('"', "'"))}]
 
 
 class OpenAIJudge:
@@ -128,6 +171,7 @@ class OpenAIJudge:
 
         self.lock, self.dropped_params = threading.Lock(), set()
         self.errors, self.budget_raises = Counter(), 0
+        self.usage = Counter()
         if cache_path:
             from pathlib import Path  # noqa: PLC0415
 
@@ -135,12 +179,32 @@ class OpenAIJudge:
                 for r in read_jsonl(cache_path):
                     self.cache[(r["model"], r.get("prompt"), r["partial"], r["final"])] = r
 
+    def _add_usage(self, u) -> None:
+        """Token accounting from the API's own usage fields (real billing quantities, not estimates)."""
+        if u is None:
+            return
+
+        def g(o, *path):
+            for k in path:
+                o = getattr(o, k, None) if not isinstance(o, dict) else o.get(k)
+                if o is None:
+                    return 0
+            return int(o or 0)
+
+        with self.lock:
+            self.usage["calls"] += 1
+            self.usage["input"] += g(u, "prompt_tokens")
+            self.usage["cached_input"] += g(u, "prompt_tokens_details", "cached_tokens")
+            self.usage["cache_write"] += g(u, "prompt_tokens_details", "cache_write_tokens")
+            self.usage["output"] += g(u, "completion_tokens")
+            self.usage["reasoning"] += g(u, "completion_tokens_details", "reasoning_tokens")
+
     TRANSIENT = ("RateLimitError", "APIConnectionError", "APITimeoutError", "InternalServerError")
 
     def _params(self) -> dict:
         # max_completion_tokens leaves room for hidden reasoning tokens on reasoning models; the JSON is ~15 tokens
         base = {"temperature": 0, "seed": 0, "max_completion_tokens": 400, "reasoning_effort": "low",
-                "response_format": {"type": "json_object"}}
+                "response_format": {"type": "json_object"}, "prompt_cache_key": f"jaldi-judge-{PROMPT_VERSION}"}
         return {k: v for k, v in base.items() if k not in self.dropped_params}
 
     def _call(self, p: str, f: str) -> dict:
@@ -154,6 +218,7 @@ class OpenAIJudge:
                 params["max_completion_tokens"] = budget
             try:
                 r = self.client.chat.completions.create(model=self.model, messages=_messages(p, f), **params)
+                self._add_usage(getattr(r, "usage", None))
                 return {"model": self.model, "prompt": PROMPT_VERSION, "partial": p, "final": f, "reply": r.choices[0].message.content or "",
                         "served_model": r.model, "fingerprint": getattr(r, "system_fingerprint", None),
                         "params": sorted(params)}
@@ -194,7 +259,10 @@ class OpenAIJudge:
                         with open(self.cache_path, "a", encoding="utf-8") as fh:
                             fh.write(json.dumps(r, ensure_ascii=False) + "\n")
                     if k % 200 == 0 or k == len(todo):
-                        print(f"[judge] {k}/{len(todo)}", flush=True)
+                        u = self.usage
+                        hit = u["cached_input"] / max(1, u["input"])
+                        print(f"[judge] {k}/{len(todo)}  tokens in={u['input']} (cached {hit:.0%}) "
+                              f"out={u['output']} (reasoning {u['reasoning']})", flush=True)
         res = []
         for p, f in pairs:
             r = self.cache[(self.model, PROMPT_VERSION, p, f)]
@@ -281,6 +349,7 @@ class CountingJudge:
     def batch(self, pairs: list[tuple[str, str]]) -> list[Judgement]:
         self.n_calls += len(pairs)
         self.prompt_chars += sum(len(PROMPT % (p, f)) for p, f in pairs)
+        self.prefix_chars = len(GUIDELINES)
         return [Judgement(False, "less")] * len(pairs)
 
 
@@ -360,4 +429,5 @@ def build_real_labels(manifest_path: str, partials_path: str, out_path: str, jud
             "judge_dropped_params": sorted(getattr(judge, "dropped_params", [])) or None,
             "judge_errors": dict(getattr(judge, "errors", {})) or None,
             "judge_budget_raises": getattr(judge, "budget_raises", None),
+            "judge_usage_tokens": dict(getattr(judge, "usage", {})) or None,
             "relation_counts": dict(Counter(p["relation"] for o in out for p in o["partials"]))}

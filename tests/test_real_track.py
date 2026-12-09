@@ -331,9 +331,9 @@ def test_openai_judge_caches_replies_and_records_model(tmp_path, monkeypatch):
 
     class _Completions:
         def create(self, model, messages, **kw):
-            calls.append(messages[0]["content"])
+            calls.append(messages[-1]["content"])
             assert kw["response_format"] == {"type": "json_object"} and "max_tokens" not in kw
-            rel = "conflict" if 'PARTIAL: "booking cancel"' in messages[0]["content"] else "less"
+            rel = "conflict" if 'PARTIAL: "booking cancel"' in messages[-1]["content"] else "less"
             msg = types.SimpleNamespace(content=f'{{"complete": true, "relation": "{rel}"}}')
             return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg)], model=model + "-2026",
                                          system_fingerprint="fp_x")
@@ -402,7 +402,7 @@ def test_openai_judge_survives_output_limit_and_bad_items(tmp_path, monkeypatch)
 
     class _Completions:
         def create(self, model, messages, **kw):
-            c = messages[0]["content"]
+            c = messages[-1]["content"]
             if 'PARTIAL: "long"' in c and kw["max_completion_tokens"] < 4000:
                 raise BadRequestError("Error code: 400 - Could not finish the message because max_tokens or model "
                                       "output limit was reached.")
@@ -429,6 +429,7 @@ def test_judge_prompt_examples_are_balanced_across_languages():
 
     ex = [ln for ln in PROMPT.splitlines() if ln.startswith("PARTIAL: \"") and "->" in ln]
     rels = [ln.rsplit('"relation": "', 1)[1].split('"')[0] for ln in ex]
-    assert len(ex) == 9 and all(rels.count(r) == 3 for r in ("same", "less", "conflict"))
+    assert len(ex) == 18 and all(rels.count(r) == 6 for r in ("same", "less", "conflict"))
     deva = [ln for ln in ex if any("\u0900" <= ch <= "\u097f" for ch in ln)]
-    assert len(deva) == 3 and sorted(ln.rsplit('"relation": "', 1)[1][:4] for ln in deva) == ["conf", "less", "same"]
+    assert len(deva) == 6 and sorted(ln.rsplit('"relation": "', 1)[1][:4] for ln in deva) == \
+        ["conf", "conf", "less", "less", "same", "same"]
