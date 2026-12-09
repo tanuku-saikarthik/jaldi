@@ -255,22 +255,50 @@ def _tagged(name: str, tag: str | None) -> str:
     return f"{stem}_{tag}.{ext}" if tag else name
 
 
+def cmd_real_stable(cfg: Config, args) -> None:
+    from .asr.real_partials import stable_partials
+
+    r = stable_partials(str(cfg.data / "partials.jsonl"), str(cfg.data / "partials_stable.jsonl"))
+    write_json(cfg.results / "real_partials_stable_meta.json", r)
+    print(json.dumps(r, indent=1))
+
+
+def cmd_real_oracle(cfg: Config, args) -> None:
+    from .asr.align import CTCAligner
+    from .asr.real_partials import oracle_partials
+
+    langs = {r["lang"] for r in read_jsonl(cfg.data / "manifest.jsonl")}
+    hi = CTCAligner(args.aligner_hi) if langs & {"hi", "hinglish"} else None
+    aligners = {"en": CTCAligner(args.aligner_en, upper=True)} if "en" in langs else {}
+    if hi:
+        aligners.update({"hi": hi, "hinglish": hi})
+    r = oracle_partials(str(cfg.data / "manifest.jsonl"), str(cfg.data / "wav"),
+                        str(cfg.data / "partials_oracle.jsonl"), cfg, aligners, args.min_score)
+    write_json(cfg.results / "real_partials_oracle_meta.json", r)
+    print(json.dumps(r, indent=1, ensure_ascii=False))
+    _gate("oracle alignment (share of turns aligned)", r["turns"] >= 0.8 * len(read_jsonl(cfg.data / "manifest.jsonl")),
+          f"{r['turns']} turns aligned, dropped {r['dropped']}")
+
+
 def cmd_real_label(cfg: Config, args) -> None:
     from .labels.real_judge import PROMPT, PROMPT_VERSION, build_real_labels
 
     (cfg.results / f"judge_prompt_{PROMPT_VERSION}.txt").write_text(PROMPT, encoding="utf-8")  # paper appendix
     judge = _judge(args, cfg)
-    labels = cfg.data / _tagged("labels.jsonl", None if args.judge == "count" else args.tag)
+    tag = args.tag if args.tag is not None else (None if args.partials == "asr" else args.partials)
+    args.tag = tag
+    src = cfg.data / ("partials.jsonl" if args.partials == "asr" else f"partials_{args.partials}.jsonl")
+    labels = cfg.data / _tagged("labels.jsonl", tag)
     if args.judge == "count":
-        labels = cfg.data / "labels_dryrun.jsonl"
-    meta = build_real_labels(str(cfg.data / "manifest.jsonl"), str(cfg.data / "partials.jsonl"),
-                             str(labels), judge, args.max_wer)
+        labels = cfg.data / _tagged("labels_dryrun.jsonl", tag)
+    meta = build_real_labels(str(cfg.data / "manifest.jsonl"), str(src), str(labels), judge, args.max_wer)
+    meta["condition"] = args.partials
     if args.judge == "count":
         r = {"judge_calls": judge.n_calls, "prompt_chars": judge.prompt_chars,
              "shared_prefix_chars": getattr(judge, "prefix_chars", None),
              "approx_input_tokens": judge.prompt_chars // 4, "approx_output_tokens": judge.n_calls * 20,
              "turns": meta["n_turns"]}
-        write_json(cfg.results / "judge_dryrun.json", r)
+        write_json(cfg.results / _tagged("judge_dryrun.json", tag), r)
         print(json.dumps(r, indent=1))
         return
     write_json(cfg.results / _tagged("labels_meta.json", args.tag), {**meta, "mode": "audio_real"})
@@ -380,11 +408,20 @@ def main(argv=None) -> None:
     p.add_argument("--asr-hinglish", default="whisper")
     p.add_argument("--no-turn-detector", action="store_true")
     p.add_argument("--limit", type=int, default=None)
+    p = sub.add_parser("real-stable", help="condition B: ASR partials minus the unstable last word")
+    p = sub.add_parser("real-oracle", help="condition A: reference words timed by CTC forced alignment")
+    p.add_argument("--aligner-en", default="facebook/wav2vec2-base-960h")
+    p.add_argument("--aligner-hi", default="ai4bharat/indicwav2vec-hindi")
+    p.add_argument("--min-score", type=float, default=-3.0, help="drop turns whose mean frame log-prob is lower")
     p = sub.add_parser("real-label")
     p.add_argument("--judge", choices=["openai", "hf", "vllm", "lexical", "count"], default="openai",
                    help="count = dry run: number of judge calls and approx tokens, no API use")
     p.add_argument("--llm-model", default=None, help="openai: exact model id (required); hf/vllm: HF repo id")
-    p.add_argument("--tag", default=None, help="suffix for outputs, e.g. 'open' for a second judge")
+    p.add_argument("--partials", choices=["asr", "stable", "oracle"], default="asr",
+                   help="asr = Whisper prefixes; stable = asr minus the unstable last word; oracle = reference "
+                        "words timed by forced alignment (no ASR)")
+    p.add_argument("--tag", default=None, help="output suffix; defaults to the condition name (none for asr). "
+                                               "Use e.g. 'open' for a second judge")
     p.add_argument("--workers", type=int, default=8, help="parallel API requests (openai)")
     p.add_argument("--max-wer", type=float, default=0.6)
     p = sub.add_parser("real-m1", help="recompute M1 from existing labels, no judge calls")
@@ -411,7 +448,8 @@ def main(argv=None) -> None:
         "encoder": cmd_encoder, "train": cmd_train, "simulate": cmd_simulate,
         "report": cmd_report, "measure-ttr": cmd_measure_ttr, "all": cmd_all,
         "real-prepare": cmd_real_prepare, "real-partials": cmd_real_partials,
-        "real-label": cmd_real_label, "real-audit": cmd_real_audit, "real-m1": cmd_real_m1,
+        "real-label": cmd_real_label, "real-audit": cmd_real_audit, "real-m1": cmd_real_m1, "real-stable": cmd_real_stable,
+        "real-oracle": cmd_real_oracle,
     }[args.cmd](cfg, args)
 
 

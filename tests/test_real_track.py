@@ -447,3 +447,53 @@ def test_conflict_cause_split():
         {"text": "mujhe kal ki booking cancel na", "actionable": 1, "contradicts": 1}]}
     assert flip(t, "prefix") and flip(t, "last_word") and not flip(t, "revised")
     assert late_flip(t, 2, "prefix") and not late_flip(t, 1, "prefix")
+
+
+def _emissions(path: list[int], V: int, sharp: float = 8.0) -> np.ndarray:
+    """Frame log-probs that strongly prefer the given per-frame token ids."""
+    logits = np.zeros((len(path), V))
+    logits[np.arange(len(path)), path] = sharp
+    return logits - np.log(np.exp(logits).sum(1, keepdims=True))
+
+
+def test_ctc_viterbi_recovers_word_times():
+    from jaldi.asr.align import ctc_viterbi, fill_missing, word_spans
+
+    blank, sep, a, b, c = 0, 1, 2, 3, 4
+    # frames: blank blank a a sep b b blank c blank  -> words "ab" (frames 2-5? no: 'a' then sep), "bc"
+    path = [blank, blank, a, a, sep, b, b, blank, c, blank]
+    logp = _emissions(path, 5)
+    targets, owner = [a, sep, b, c], [0, -1, 1, 1]
+    frames = ctc_viterbi(logp, targets, blank)
+    assert frames == [-1, -1, 0, 0, 1, 2, 2, -1, 3, -1]
+    spans = word_spans(frames, owner, 2, 20.0)
+    assert spans == [(40.0, 80.0), (100.0, 180.0)]
+    filled, miss = fill_missing([(0.0, 40.0), None, (100.0, 140.0)])
+    assert miss == 1 and filled[1] == (40.0, 100.0)
+    assert ctc_viterbi(_emissions([blank, a], 5), [a, b, c], blank) is None  # too short to spell
+
+
+def test_oracle_partials_are_word_prefixes_and_end_complete():
+    from jaldi.asr.real_partials import oracle_from_words
+    from jaldi.eval.real_m1 import prefix_status
+
+    timed = [("mujhe", 0, 300), ("kal", 320, 500), ("ki", 520, 600), ("booking", 620, 1000),
+             ("cancel", 1020, 1400), ("nahi", 1420, 1700), ("karni", 1720, 2100)]
+    parts = oracle_from_words(timed, 2600, 200)
+    final = " ".join(w for w, _, _ in timed)
+    assert parts[0]["text"] == "mujhe" and parts[-1]["t_ms"] == 2600 and parts[-1]["text"] == final
+    assert all(prefix_status(p["text"], final) == "prefix" for p in parts)
+    at_1600 = next(p for p in parts if p["t_ms"] == 1600)
+    assert at_1600["text"] == "mujhe kal ki booking cancel"  # 'nahi' still being spoken -> not yet in
+
+
+def test_stable_partials_drop_the_last_word_except_at_end(tmp_path):
+    from jaldi.asr.real_partials import stable_partials
+
+    rec = {"id": "x", "eot_ms": 1000, "final_text": "find an expensive one", "partials": [
+        {"t_ms": 200, "text": "find"}, {"t_ms": 600, "text": "find an expense"},
+        {"t_ms": 1000, "text": "find an expensive one"}]}
+    (tmp_path / "p.jsonl").write_text(json.dumps(rec))
+    r = stable_partials(str(tmp_path / "p.jsonl"), str(tmp_path / "s.jsonl"))
+    out = read_jsonl(tmp_path / "s.jsonl")[0]["partials"]
+    assert [p["text"] for p in out] == ["find an", "find an expensive one"] and r["partials_dropped_empty"] == 1

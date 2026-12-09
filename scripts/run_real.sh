@@ -10,6 +10,10 @@
 # Optional:
 #   SKIP_HI=1          English only (while IndicVoices access is pending)
 #   FROM=label         resume: prepare | partials | label | audit | models  (reuses files in $DATA)
+#   CONDITIONS="asr stable oracle"   which partial conditions to judge (default: all three)
+#     asr    = Whisper on growing audio prefixes (realistic)
+#     stable = asr minus the still-unstable last word (what production systems do)
+#     oracle = reference words timed by CTC forced alignment, no ASR (the clean language test)
 #   JUDGE2_MODEL=...   second, open judge through transformers (e.g. an HF repo id); outputs tagged _open
 #   ASR_HI=indicconformer   Hindi ASR engine for partials
 # Outputs: $DATA (wavs, manifest, partials, labels, judge cache; not in git) and $RES/*.json (commit these).
@@ -54,24 +58,34 @@ if step partials; then
   echo "== partials (Whisper on growing audio prefixes)"
   $J real-partials ${ASR_HI:+--asr-hi $ASR_HI}
 fi
+CONDITIONS="${CONDITIONS:-asr stable oracle}"
+if step label; then   # derived partial conditions are cheap; rebuilt on every label run
+  [[ " $CONDITIONS " == *" stable "* ]] && { echo "== stable partials"; $J real-stable; }
+  [[ " $CONDITIONS " == *" oracle "* ]] && { echo "== oracle partials (forced alignment)"; $J real-oracle; }
+fi
 
 if step label; then
-  echo "== judge: dry run (counts calls, no API use)"
-  $J real-label --judge count
+  for c in $CONDITIONS; do
+    echo "== judge dry run [$c] (counts calls, no API use)"
+    $J real-label --judge count --partials "$c"
+  done
   if [ -z "${OPENAI_API_KEY:-}" ] || [ -z "${JUDGE_MODEL:-}" ]; then
     echo "== stopping: set OPENAI_API_KEY and JUDGE_MODEL, then re-run with FROM=label"; exit 0
   fi
-  echo "== judge: $JUDGE_MODEL (all languages)"
-  $J real-label --judge openai --llm-model "$JUDGE_MODEL"
+  for c in $CONDITIONS; do
+    echo "== judge [$c]: $JUDGE_MODEL (all languages)"
+    $J real-label --judge openai --llm-model "$JUDGE_MODEL" --partials "$c"
+  done
   if [ -n "${JUDGE2_MODEL:-}" ]; then
-    echo "== second judge (open): $JUDGE2_MODEL"
-    $J real-label --judge hf --llm-model "$JUDGE2_MODEL" --tag open
+    echo "== second judge (open) on oracle: $JUDGE2_MODEL"
+    $J real-label --judge hf --llm-model "$JUDGE2_MODEL" --partials oracle --tag oracle_open
   fi
 fi
 
 if step audit; then
-  echo "== blind audit sheet"
-  $J real-audit --n 100
+  echo "== blind audit sheets (oracle = the hypothesis test; asr = the realistic condition)"
+  [[ " $CONDITIONS " == *" oracle "* ]] && $J real-audit --tag oracle --n 100
+  [[ " $CONDITIONS " == *" asr "* ]] && $J real-audit --n 50
 fi
 
 if step models; then

@@ -85,3 +85,13 @@ scenario-schema labeller with an open-domain judge.
 - Audit made blind (judge labels in a separate key file), 100 rows/language, stratum-weighted scores, optional
   second annotator column (human2_relation) for human-human kappa.
 - Known: 8 dialogues -> all in train split; models step is skipped for small runs.
+
+### 2026-12-09 — English smoke result splits by cause; two new conditions
+- GPT-6 Luna judge on 133 EN turns: flip (any cause) 59.4%, but by cause: linguistic (partial is a word prefix of
+  the final) 3.0% of turns / late<=2 words 0.8%; ASR last-word artifacts 41.4%; other ASR revisions 33.1%.
+  229 conflict partials: 9 linguistic, 134 last-word, 86 revised. Prefix-ASR simulation likely exaggerates the
+  last-word artifacts vs real streaming ASR (limitation; no streaming key for a fidelity check).
+- Real cost of that run from API usage: 2.81M input (97% cached), 212k output (170k reasoning) ~ $0.14.
+- Added condition A `oracle` (reference words timed by numpy CTC Viterbi over wav2vec2: EN
+  facebook/wav2vec2-base-960h, HI ai4bharat/indicwav2vec-hindi [gated]) = the clean language test, and condition B
+  `stable` (ASR partial minus its last word, the usual production fix). Same time grid as `asr`.
