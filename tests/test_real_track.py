@@ -257,3 +257,38 @@ def test_spokenwoz_annotation_loader_accepts_dict_list_and_folder(tmp_path):
     f = tmp_path / "l.json"
     f.write_text(json.dumps([{"dialogue_id": "MUL0002", **_dialogue()}]))
     assert "MUL0002" in S.load_spokenwoz_annotations(str(f))
+
+
+def test_spokenwoz_log_keyed_by_turn_id_with_string_times():
+    dlg = {"log": {
+        "1": {"words": [{"word": "sure", "begin_time": "1.4", "end_time": "2.0", "channel_id": "1"}]},
+        "0": {"words": [{"word": "i", "begin_time": "0.0", "end_time": "0.2", "channel_id": "0"},
+                        {"word": "need", "begin_time": "0.25", "end_time": "0.5", "channel_id": "0"},
+                        {"word": "a", "begin_time": "0.55", "end_time": "0.7", "channel_id": "0"},
+                        {"word": "table", "begin_time": "0.75", "end_time": "1.2", "channel_id": "0"}]},
+        "2": {"words": [{"text": "for", "begin_time": "00:03.0", "end_time": "00:03.2", "channel_id": 0},
+                        {"text": "six", "begin_time": "00:03.25", "end_time": "00:03.6", "channel_id": 0}]},
+    }}
+    t = S.spokenwoz_turns(dlg)
+    assert [x["text"] for x in t] == ["i need a table", "for six"] and t[1]["start_ms"] == 3000
+    assert all(x["channel"] == 0 for x in t)  # even turns vote channel 0 as the user, even if system spoke on 1
+
+
+def test_hf_spec_downloads_data_json(tmp_path, monkeypatch):
+    f = tmp_path / "data.json"
+    f.write_text(json.dumps({"MUL0001": _dialogue()}))
+    import sys
+    import types
+
+    huggingface_hub = types.ModuleType("huggingface_hub")
+    monkeypatch.setitem(sys.modules, "huggingface_hub", huggingface_hub)
+    seen = {}
+
+    def fake(repo, name, repo_type=None, **kw):
+        seen.update(repo=repo, name=name, repo_type=repo_type)
+        return str(f)
+
+    huggingface_hub.hf_hub_download = fake
+    ann = S.load_spokenwoz_annotations(S.DEFAULT_ANN)
+    assert "MUL0001" in ann and seen == {"repo": "ssz1111/SpokenWOZ-Train-Text", "name": "data.json",
+                                         "repo_type": "dataset"}

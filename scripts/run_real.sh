@@ -2,7 +2,7 @@
 # One-shot real-speech run on a single A100 (Colab or your own box). Needs network access to Hugging Face.
 #
 #   export HF_TOKEN=hf_...            # read token; accept the IndicVoices terms on its HF page first
-#   export EN_ARGS="--source spokenwoz-hf --path /data/spokenwoz_text.json"   # audio streams from HF; --path = official Text Train&Dev JSON
+#   export EN_ARGS="--source spokenwoz-hf"   # audio streams from HF; annotations (data.json, ~246 MB) fetched from ssz1111/SpokenWOZ-Train-Text
 #   bash scripts/run_real.sh 1500     # turns per language bucket (default 1500)
 #
 # Two virtualenvs because whisper/IndicConformer and vLLM want different transformers versions.

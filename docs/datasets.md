@@ -17,13 +17,21 @@ CoMuMDR (audio not released), MUCS 2021 (lectures, not task-oriented), `adimyth/
 (real IndicVoices-derived 8 s clips with turn-end labels, 11 Indic languages, **no English**; useful as a
 cross-check on turn-end behaviour, not as the main corpus).
 
-## SpokenWOZ without downloading the audio
+## SpokenWOZ without downloading anything by hand
 
-`ssz1111/SpokenWOZ-Train-Audio` (HF mirror, no dataset card, licence not stated; the original is CC BY-NC 4.0).
-Checked on a real row (2026-12-09): columns are only `wav` (AudioDecoder) and `__key__`
-(`audio_5700_train_dev/MUL0003`). **No transcript, word timestamps or channel info.** So the audio streams
-from HF, but the turns come from the official *SpokenWOZ Text Training & Dev Sets* JSON, joined on the
-dialogue id: `--source spokenwoz-hf --path <that json>`. Per-word key names in that JSON are still unverified.
+Two HF repos, both by `ssz1111` (no licence on the HF pages; the original is CC BY-NC 4.0):
+
+- `SpokenWOZ-Train-Audio`: whole-dialogue audio only. A real row has columns `wav` (AudioDecoder) and
+  `__key__` (`audio_5700_train_dev/MUL0003`). No transcript, timestamps or channels.
+- `SpokenWOZ-Train-Text`: `data.json` (246 MB), `ontology.json`, `valListFile.json` and a `db/` folder.
+  `load_dataset` on this repo returns **database rows** (train timetables), not dialogues, so the adapter
+  downloads `data.json` directly instead. Per its card the layout is
+  `{dialogue_id: {log: {turn_id: {words: [{word, begin_time, end_time, channel_id, word_index}]}}}}`;
+  the word key is written as a template there, and key names / time format are verified only against the card.
+
+`--source spokenwoz-hf` joins the two on the dialogue id. The user channel is guessed as the majority channel
+in even-numbered turns; check it on the first run (listen to a few clips). The card says the test set is not
+released, so only train+dev (5,700 dialogues) are available.
 
 ## The confound to report, not hide
 

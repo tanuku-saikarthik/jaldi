@@ -167,27 +167,61 @@ def prepare_local(folder: str, out_dir: str, seed: int = 13, channel_8k: bool = 
     return _write_manifest(man, out_dir, {"source": str(base)})
 
 
+def _num(v) -> float | None:
+    """Seconds/ms as float, numeric string, or 'HH:MM:SS.mmm' / 'MM:SS.mmm'. None if unparsable."""
+    if v is None or v == "":
+        return None
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        pass
+    try:
+        parts = [float(x) for x in str(v).split(":")]
+    except ValueError:
+        return None
+    sec = 0.0
+    for x in parts:
+        sec = sec * 60 + x
+    return sec
+
+
+def _log_turns(dialogue: dict) -> list[dict]:
+    """dialogue["log"] as an ordered list of turns. The dataset card shows it keyed by turn id."""
+    log = dialogue.get("log", [])
+    if isinstance(log, dict):
+        return [v for _, v in sorted(log.items(), key=lambda kv: (int(kv[0]) if str(kv[0]).isdigit() else 1e9,
+                                                                  str(kv[0])))]
+    return list(log)
+
+
 def spokenwoz_turns(dialogue: dict, user_channel: int | None = None, gap_ms: float = 700.0) -> list[dict]:
     """Split one SpokenWOZ dialogue json into user turns from per-word timestamps.
 
-    UNVERIFIED layout: expects dialogue["log"][k]["words"] = [{word|text, begin_time, end_time,
-    channel_id}, ...]. User turns are the words on `user_channel` (default: channel of the first turn);
-    words are merged into one turn until a silence of gap_ms. Times are in seconds or milliseconds
-    (detected from magnitude). Returns [{start_ms, end_ms, text, channel}].
+    Layout per the dataset card: log[turn]["words"] = [{<word key>, begin_time, end_time, channel_id,
+    word_index}]. The card writes the word key as a template, so "word" / "text" / "word_context" /
+    "content" are all accepted. Times may be numbers or strings, in seconds or ms (detected from magnitude).
+    The user channel is the majority channel in even-indexed turns (MultiWOZ convention: user speaks
+    first); UNVERIFIED on the real data. Words on that channel are merged into one turn until a
+    silence of gap_ms. Returns [{start_ms, end_ms, text, channel}].
     """
-    words = []
-    for turn in dialogue.get("log", []):
+    words, even_votes = [], {}
+    for i, turn in enumerate(_log_turns(dialogue)):
         for w in turn.get("words", []) or []:
-            tx = w.get("word", w.get("text"))
-            if tx is None or w.get("begin_time") is None:
+            tx = next((w[k] for k in ("word", "text", "word_context", "content") if w.get(k) not in (None, "")),
+                      None)
+            b, e = _num(w.get("begin_time")), _num(w.get("end_time"))
+            if tx is None or b is None or e is None:
                 continue
-            words.append((float(w["begin_time"]), float(w["end_time"]), str(tx), int(w.get("channel_id", 0))))
+            ch = int(float(w.get("channel_id", 0) or 0))
+            words.append((b, e, str(tx), ch))
+            if i % 2 == 0:
+                even_votes[ch] = even_votes.get(ch, 0) + 1
     if not words:
         return []
     scale = 1.0 if max(w[1] for w in words) > 3600 else 1000.0  # seconds -> ms
     words = [(b * scale, e * scale, t, c) for b, e, t, c in words]
     if user_channel is None:
-        user_channel = words[0][3]
+        user_channel = max(even_votes, key=even_votes.get) if even_votes else words[0][3]
     words = sorted((w for w in words if w[3] == user_channel), key=lambda w: w[0])
     turns, cur = [], None
     for b, e, t, c in words:
@@ -240,6 +274,10 @@ def cut_spokenwoz_turns(did: str, dlg: dict, x: np.ndarray, sr: int, min_s: floa
 
 def load_spokenwoz_annotations(path: str) -> dict:
     """Official Text Training & Dev JSON: {dialogue_id: dialogue}. Accepts a file or a folder holding it."""
+    if str(path).startswith("hf:"):  # e.g. hf:ssz1111/SpokenWOZ-Train-Text -> its data.json (~246 MB)
+        from huggingface_hub import hf_hub_download  # noqa: PLC0415
+
+        path = hf_hub_download(str(path)[3:], "data.json", repo_type="dataset")
     p = Path(path)
     jf = p if p.is_file() else (p / "data.json" if (p / "data.json").exists() else next(p.glob("*.json")))
     data = json.loads(jf.read_text(encoding="utf-8"))
@@ -272,6 +310,9 @@ def prepare_spokenwoz_rows(rows_iter, ann: dict, out_dir: str, per_lang: int = 1
     man = finalize(rows, Path(out_dir) / "wav", audio, channel_8k, seed)
     return _write_manifest(man, out_dir, {**(extra or {}), "dialogues_seen": len(seen),
                                           "dialogues_without_annotation": no_ann, "layout": "unverified"})
+
+
+DEFAULT_ANN = "hf:ssz1111/SpokenWOZ-Train-Text"
 
 
 def prepare_spokenwoz_hf(ann_path: str, out_dir: str, per_lang: int = 1500, seed: int = 13,

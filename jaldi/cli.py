@@ -198,9 +198,7 @@ def cmd_real_prepare(cfg: Config, args) -> None:
     if args.source == "local":
         meta = S.prepare_local(args.path, out, cfg.seed, args.channel_8k)
     elif args.source == "spokenwoz-hf":
-        if not args.path:
-            raise SystemExit("spokenwoz-hf needs --path to the official 'SpokenWOZ Text Training & Dev' JSON")
-        meta = S.prepare_spokenwoz_hf(args.path, out, args.per_lang, cfg.seed, channel_8k=args.channel_8k)
+        meta = S.prepare_spokenwoz_hf(args.path or S.DEFAULT_ANN, out, args.per_lang, cfg.seed, channel_8k=args.channel_8k)
     elif args.source == "spokenwoz":
         meta = S.prepare_spokenwoz(args.path, out, args.per_lang, cfg.seed, channel_8k=args.channel_8k)
     else:
@@ -310,7 +308,7 @@ def main(argv=None) -> None:
     p.add_argument("--llm-model", default="Qwen/Qwen2.5-7B-Instruct")
     p = sub.add_parser("real-prepare", help="real speech -> data/manifest.jsonl + wav/")
     p.add_argument("--source", required=True, help="indicvoices-hi | spokenwoz-hf | spokenwoz | local | custom-hf")
-    p.add_argument("--path", default=None, help="local: folder; spokenwoz: folder; spokenwoz-hf: the text JSON")
+    p.add_argument("--path", default=None, help="local: folder; spokenwoz: folder; spokenwoz-hf: annotations JSON, default = data.json from the HF text repo")
     p.add_argument("--per-lang", type=int, default=1500)
     p.add_argument("--tasks", nargs="*", default=None, help="keep only these task_name values")
     p.add_argument("--lang", default=None, help="force the language tag (e.g. en)")
