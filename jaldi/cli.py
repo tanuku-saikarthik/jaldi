@@ -255,6 +255,21 @@ def _tagged(name: str, tag: str | None) -> str:
     return f"{stem}_{tag}.{ext}" if tag else name
 
 
+def cmd_real_peek(cfg: Config, args) -> None:
+    """Print random reference transcripts per language and task (to check that rows are complete turns)."""
+    import random
+    from collections import defaultdict
+
+    by = defaultdict(list)
+    for r in read_jsonl(cfg.data / "manifest.jsonl"):
+        by[(r["lang"], r.get("task", "open"))].append(r)
+    rng = random.Random(0)
+    for (lang, task), rs in sorted(by.items()):
+        print(f"\n=== {lang} / {task}: {len(rs)} turns")
+        for r in rng.sample(rs, min(args.n, len(rs))):
+            print(f"  [{r['duration_s']:.1f}s] {r['text']}")
+
+
 def cmd_real_stable(cfg: Config, args) -> None:
     from .asr.real_partials import stable_partials
 
@@ -408,6 +423,8 @@ def main(argv=None) -> None:
     p.add_argument("--asr-hinglish", default="whisper")
     p.add_argument("--no-turn-detector", action="store_true")
     p.add_argument("--limit", type=int, default=None)
+    p = sub.add_parser("real-peek", help="print random transcripts per language/task")
+    p.add_argument("--n", type=int, default=12)
     p = sub.add_parser("real-stable", help="condition B: ASR partials minus the unstable last word")
     p = sub.add_parser("real-oracle", help="condition A: reference words timed by CTC forced alignment")
     p.add_argument("--aligner-en", default="facebook/wav2vec2-base-960h")
@@ -448,7 +465,7 @@ def main(argv=None) -> None:
         "encoder": cmd_encoder, "train": cmd_train, "simulate": cmd_simulate,
         "report": cmd_report, "measure-ttr": cmd_measure_ttr, "all": cmd_all,
         "real-prepare": cmd_real_prepare, "real-partials": cmd_real_partials,
-        "real-label": cmd_real_label, "real-audit": cmd_real_audit, "real-m1": cmd_real_m1, "real-stable": cmd_real_stable,
+        "real-label": cmd_real_label, "real-audit": cmd_real_audit, "real-m1": cmd_real_m1, "real-stable": cmd_real_stable, "real-peek": cmd_real_peek,
         "real-oracle": cmd_real_oracle,
     }[args.cmd](cfg, args)
 

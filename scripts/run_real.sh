@@ -52,6 +52,7 @@ if step prepare; then
     # shellcheck disable=SC2086
     $J real-prepare $EN_ARGS --per-lang "$N" --channel-8k
   fi
+  $J real-peek --n 8   # eyeball: are rows complete turns?
 fi
 
 if step partials; then

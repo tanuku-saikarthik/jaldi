@@ -31,8 +31,12 @@ PRESETS = {
     # IndicVoices Hindi. Columns as listed on the dataset card; gated (accept terms + HF token).
     "indicvoices-hi": {
         "dataset": "ai4bharat/IndicVoices", "config": "hindi", "split": "valid",
-        "audio": "audio_filepath", "text": ["verbatim", "text", "normalized"],
+        "audio": "audio_filepath", "text": ["normalized", "text", "verbatim"],  # standard spelling (checked 2026-12-09)
         "speaker": "speaker_id", "task": "task_name", "duration": "duration", "lang": None,
+        # Task-like and conversational speech only; monologues (Extempore topics, read Wikipedia) excluded.
+        # Substring match on task_name; every kept turn records its task so results can be split by it.
+        "tasks": ["Conversation", "Commands", "Booking", "Shopping"],
+        "primary_lang": "hi",  # stop when this bucket is full; hinglish is collected best-effort (~3% of rows)
     },
     "custom-hf": {},
 }
@@ -127,11 +131,16 @@ def prepare_hf(preset: str, out_dir: str, per_lang: int, seed: int = 13, min_s: 
     kept: Counter = Counter()
     rows, audio = [], {}
     max_per_speaker = max(3, per_lang // 40)  # many speakers, none dominating
+    tasks = tasks or spec.get("tasks")
+    primary = lang or spec.get("primary_lang")
     for n, row in enumerate(ds):
-        if n >= scan_limit or all(kept[k] >= per_lang for k in ([lang] if lang else ["hi", "hinglish"])):
+        full = [primary] if primary else ["hi", "hinglish"]
+        if n >= scan_limit or all(kept[k] >= per_lang for k in full):
             break
+        if n % 2000 == 0:
+            print(f"[prepare] scanned {n} rows, kept {dict(kept)}", flush=True)
         task = str(row.get(spec.get("task") or "", "") or "")
-        if tasks and task not in tasks:
+        if tasks and not any(t.lower() in task.lower() for t in tasks):
             continue
         dur = float(row.get(spec.get("duration") or "", 0) or 0)
         if dur and not (min_s <= dur <= max_s):
@@ -154,6 +163,7 @@ def prepare_hf(preset: str, out_dir: str, per_lang: int, seed: int = 13, min_s: 
         per_speaker[(tag, spk)] += 1
     man = finalize(rows, Path(out_dir) / "wav", audio, channel_8k, seed)
     return _write_manifest(man, out_dir, {"preset": preset, "scanned_rows": n + 1, "tasks": tasks,
+                                          "by_task": dict(Counter(r["task"] for r in man)),
                                           "lang_tagging": "hi/hinglish by transcript heuristic"
                                           if not lang else f"fixed={lang}"})
 
