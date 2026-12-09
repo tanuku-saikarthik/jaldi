@@ -17,6 +17,14 @@ CoMuMDR (audio not released), MUCS 2021 (lectures, not task-oriented), `adimyth/
 (real IndicVoices-derived 8 s clips with turn-end labels, 11 Indic languages, **no English**; useful as a
 cross-check on turn-end behaviour, not as the main corpus).
 
+## SpokenWOZ without downloading the audio
+
+`ssz1111/SpokenWOZ-Train-Audio` (HF mirror, no dataset card, licence not stated; the original is CC BY-NC 4.0).
+Checked on a real row (2026-12-09): columns are only `wav` (AudioDecoder) and `__key__`
+(`audio_5700_train_dev/MUL0003`). **No transcript, word timestamps or channel info.** So the audio streams
+from HF, but the turns come from the official *SpokenWOZ Text Training & Dev Sets* JSON, joined on the
+dialogue id: `--source spokenwoz-hf --path <that json>`. Per-word key names in that JSON are still unverified.
+
 ## The confound to report, not hide
 
 Hindi (IndicVoices) and English (SpokenWOZ) differ in domain, speakers and channel. Mitigations, all in code:

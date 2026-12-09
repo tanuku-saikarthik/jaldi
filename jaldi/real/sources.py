@@ -200,35 +200,115 @@ def spokenwoz_turns(dialogue: dict, user_channel: int | None = None, gap_ms: flo
     return turns
 
 
-def prepare_spokenwoz(folder: str, out_dir: str, per_lang: int = 1500, seed: int = 13,
-                      min_s: float = 2.0, max_s: float = 15.0, channel_8k: bool = True) -> dict:
+def decode_audio_multi(a) -> tuple[np.ndarray, int]:
+    """Audio cell -> float32 array (n,) or (n, channels), sample rate. Keeps channels (SpokenWOZ is 2-ch).
+
+    Accepts HF cells decoded with decode=False ({"bytes"|"path"}), {"array","sampling_rate"}, or a
+    torchcodec AudioDecoder (what `datasets` returns by default for this mirror).
+    """
     import soundfile as sf  # noqa: PLC0415
 
-    base = Path(folder)
-    jf = base / "data.json" if (base / "data.json").exists() else next(base.glob("*.json"))
-    data = json.loads(jf.read_text(encoding="utf-8"))
+    if hasattr(a, "get_all_samples"):  # torchcodec AudioDecoder
+        smp = a.get_all_samples()
+        return np.asarray(smp.data, np.float32).T, int(smp.sample_rate)
+    if isinstance(a, dict) and a.get("array") is not None:
+        x = np.asarray(a["array"], np.float32)
+        return (x.T if x.ndim > 1 and x.shape[0] < x.shape[1] else x), int(a["sampling_rate"])
+    if isinstance(a, dict) and a.get("bytes"):
+        return sf.read(io.BytesIO(a["bytes"]), dtype="float32", always_2d=False)
+    return sf.read(a["path"] if isinstance(a, dict) else a, dtype="float32")
+
+
+def cut_spokenwoz_turns(did: str, dlg: dict, x: np.ndarray, sr: int, min_s: float, max_s: float):
+    """User turns of one dialogue -> (manifest rows, {id: (audio, sr)}). Cuts the user's own channel."""
     rows, audio = [], {}
-    for did, dlg in data.items():
-        wav_path = next(iter(list(base.rglob(f"{did}.wav"))), None)
-        if wav_path is None:
+    for k, t in enumerate(spokenwoz_turns(dlg)):
+        dur = (t["end_ms"] - t["start_ms"]) / 1000
+        if not (min_s <= dur <= max_s) or len(tokens(t["text"])) < 3:
             continue
-        x, sr = sf.read(wav_path, dtype="float32")
-        for k, t in enumerate(spokenwoz_turns(dlg)):
-            dur = (t["end_ms"] - t["start_ms"]) / 1000
-            if not (min_s <= dur <= max_s) or len(tokens(t["text"])) < 3:
-                continue
-            ch = x[:, t["channel"]] if x.ndim > 1 and t["channel"] < x.shape[1] else (x.mean(axis=1) if x.ndim > 1 else x)
-            seg = ch[int(t["start_ms"] / 1000 * sr): int(t["end_ms"] / 1000 * sr)]
-            rid = f"spokenwoz-{did}-{k:03d}"
-            rows.append({"id": rid, "lang": "en", "speaker": f"spokenwoz:{did}:{t['channel']}",
-                         "text": t["text"], "dataset": "spokenwoz", "task": "booking"})
-            audio[rid] = (seg.astype(np.float32), sr)
-            if len(rows) >= per_lang:
-                break
+        if x.ndim > 1:
+            ch = x[:, t["channel"]] if t["channel"] < x.shape[1] else x.mean(axis=1)
+        else:
+            ch = x
+        seg = ch[int(t["start_ms"] / 1000 * sr): int(t["end_ms"] / 1000 * sr)]
+        rid = f"spokenwoz-{did}-{k:03d}"
+        rows.append({"id": rid, "lang": "en", "speaker": f"spokenwoz:{did}:{t['channel']}",
+                     "text": t["text"], "dataset": "spokenwoz", "task": "booking"})
+        audio[rid] = (seg.astype(np.float32), sr)
+    return rows, audio
+
+
+def load_spokenwoz_annotations(path: str) -> dict:
+    """Official Text Training & Dev JSON: {dialogue_id: dialogue}. Accepts a file or a folder holding it."""
+    p = Path(path)
+    jf = p if p.is_file() else (p / "data.json" if (p / "data.json").exists() else next(p.glob("*.json")))
+    data = json.loads(jf.read_text(encoding="utf-8"))
+    if isinstance(data, list):  # tolerate [{"dialogue_id"|"id": ..., ...}]
+        data = {d.get("dialogue_id", d.get("id")): d for d in data}
+    return data
+
+
+def prepare_spokenwoz_rows(rows_iter, ann: dict, out_dir: str, per_lang: int = 1500, seed: int = 13,
+                           min_s: float = 2.0, max_s: float = 15.0, channel_8k: bool = True,
+                           audio_col: str = "wav", key_col: str = "__key__",
+                           extra: dict | None = None) -> dict:
+    """Join dialogue audio rows (key = '<dir>/<dialogue id>') with the official annotations by id."""
+    rows, audio, seen, no_ann = [], {}, set(), 0
+    for r in rows_iter:
+        did = str(r[key_col]).split("/")[-1].removesuffix(".wav")
+        if did in seen:
+            continue
+        seen.add(did)
+        if did not in ann:
+            no_ann += 1
+            continue
+        x, sr = decode_audio_multi(r[audio_col])
+        rr, aa = cut_spokenwoz_turns(did, ann[did], x, sr, min_s, max_s)
+        keep = rr[: max(0, per_lang - len(rows))]
+        rows += keep
+        audio.update({q["id"]: aa[q["id"]] for q in keep})
         if len(rows) >= per_lang:
             break
     man = finalize(rows, Path(out_dir) / "wav", audio, channel_8k, seed)
-    return _write_manifest(man, out_dir, {"source": str(base), "layout": "unverified"})
+    return _write_manifest(man, out_dir, {**(extra or {}), "dialogues_seen": len(seen),
+                                          "dialogues_without_annotation": no_ann, "layout": "unverified"})
+
+
+def prepare_spokenwoz_hf(ann_path: str, out_dir: str, per_lang: int = 1500, seed: int = 13,
+                         dataset: str = "ssz1111/SpokenWOZ-Train-Audio", splits=("train", "validation"),
+                         **kw) -> dict:
+    """Stream whole-dialogue audio from the HF mirror, annotations from the official text JSON.
+
+    The mirror has columns `wav` (AudioDecoder) and `__key__` only: no transcript, timestamps or channels.
+    """
+    from datasets import load_dataset  # noqa: PLC0415
+
+    ann = load_spokenwoz_annotations(ann_path)
+
+    def stream():
+        for sp in splits:
+            yield from load_dataset(dataset, split=sp, streaming=True)
+
+    return prepare_spokenwoz_rows(stream(), ann, out_dir, per_lang, seed,
+                                  extra={"source": dataset, "annotations": str(ann_path)}, **kw)
+
+
+def prepare_spokenwoz(folder: str, out_dir: str, per_lang: int = 1500, seed: int = 13,
+                      min_s: float = 2.0, max_s: float = 15.0, channel_8k: bool = True) -> dict:
+    """Local folder with <dialogue id>.wav files + the official JSON."""
+    import soundfile as sf  # noqa: PLC0415
+
+    base = Path(folder)
+    ann = load_spokenwoz_annotations(folder)
+    wavs = {w.stem: w for w in base.rglob("*.wav")}
+
+    def rows_iter():
+        for did, w in wavs.items():
+            x, sr = sf.read(w, dtype="float32")
+            yield {"__key__": did, "wav": {"array": x, "sampling_rate": sr}}
+
+    return prepare_spokenwoz_rows(rows_iter(), ann, out_dir, per_lang, seed, min_s, max_s, channel_8k,
+                                  extra={"source": str(base)})
 
 
 def _write_manifest(rows: list[dict], out_dir: str, extra: dict) -> dict:

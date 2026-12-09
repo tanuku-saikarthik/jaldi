@@ -200,3 +200,60 @@ def test_audit_roundtrip(tmp_path):
         w.writerows(rows)
     s = score_audit(str(out))
     assert s["accuracy"] == 1.0 and s["kappa"] == 1.0 and s["conflict_recall"] == 1.0
+
+
+def _stereo_wav_bytes(sec_user=(0.0, 1.2), sec_agent=(1.4, 2.0), total=3.0):
+    import io
+
+    n = int(total * SR)
+    x = np.zeros((n, 2), np.float32)
+    for ch, (a, b) in enumerate((sec_user, sec_agent)):
+        t = np.arange(int((b - a) * SR)) / SR
+        x[int(a * SR): int(a * SR) + len(t), ch] = 0.4 * np.sin(2 * np.pi * (180 + 60 * ch) * t)
+    buf = io.BytesIO()
+    sf.write(buf, x, SR, format="WAV")
+    return buf.getvalue()
+
+
+def _dialogue():
+    w = lambda tx, b, e, ch: {"word": tx, "begin_time": b, "end_time": e, "channel_id": ch}  # noqa: E731
+    return {"log": [
+        {"words": [w("i", 0.0, 0.2, 0), w("need", 0.25, 0.5, 0), w("a", 0.55, 0.7, 0), w("table", 0.75, 1.2, 0)]},
+        {"words": [w("sure", 1.4, 2.0, 1)]},
+    ]}
+
+
+def test_spokenwoz_hf_adapter_joins_audio_rows_with_annotations(tmp_path):
+    class FakeDecoder:  # what datasets returns by default for the HF mirror
+        def get_all_samples(self):
+            x, sr = sf.read(__import__("io").BytesIO(_stereo_wav_bytes()), dtype="float32")
+
+            class S_:
+                data, sample_rate = x.T, sr
+
+            return S_
+
+    rows = [
+        {"__key__": "audio_5700_train_dev/MUL0003", "wav": FakeDecoder()},
+        {"__key__": "audio_5700_train_dev/MUL0003", "wav": FakeDecoder()},  # duplicate row is ignored
+        {"__key__": "audio_5700_train_dev/NOANN", "wav": {"bytes": _stereo_wav_bytes()}},
+        {"__key__": "audio_5700_train_dev/PMUL9", "wav": {"bytes": _stereo_wav_bytes()}},
+    ]
+    ann = {"MUL0003": _dialogue(), "PMUL9": _dialogue()}
+    meta = S.prepare_spokenwoz_rows(iter(rows), ann, str(tmp_path / "d"), per_lang=10, min_s=0.5)
+    assert meta["n"] == 2 and meta["dialogues_seen"] == 3 and meta["dialogues_without_annotation"] == 1
+    man = read_jsonl(tmp_path / "d" / "manifest.jsonl")
+    assert {m["text"] for m in man} == {"i need a table"} and all(m["lang"] == "en" for m in man)
+    x, sr = sf.read(tmp_path / "d" / "wav" / man[0]["wav"])
+    assert sr == SR and 1.0 < len(x) / SR < 1.4
+    assert float(np.abs(x).max()) > 0.5  # the user's channel was cut, not the silent agent channel
+    # same dialogue never lands in two splits
+    assert len({m["split"] for m in man if m["speaker"] == man[0]["speaker"]}) == 1
+
+
+def test_spokenwoz_annotation_loader_accepts_dict_list_and_folder(tmp_path):
+    (tmp_path / "data.json").write_text(json.dumps({"MUL0001": _dialogue()}))
+    assert "MUL0001" in S.load_spokenwoz_annotations(str(tmp_path))
+    f = tmp_path / "l.json"
+    f.write_text(json.dumps([{"dialogue_id": "MUL0002", **_dialogue()}]))
+    assert "MUL0002" in S.load_spokenwoz_annotations(str(f))
