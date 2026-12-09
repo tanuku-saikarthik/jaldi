@@ -2,6 +2,7 @@
 
 import csv
 import json
+import sys
 
 import numpy as np
 import soundfile as sf
@@ -180,26 +181,33 @@ def test_late_flip_and_gap():
     assert lo > 0.3 and abs(d - 0.6) < 1e-9 and hi > d
 
 
-def test_audit_roundtrip(tmp_path):
+def test_audit_is_blind_and_scores_weighted(tmp_path):
     turns = []
     for lang in ("en", "hi", "hinglish"):
-        for i in range(12):
-            rel = ("conflict", "same", "less")[i % 3]
+        for i in range(30):
+            rel = ("conflict", "same", "less", "less", "less", "same")[i % 6]  # conflict is the rare stratum
             turns.append({"id": f"{lang}{i}", "lang": lang, "final_text": "x y z w",
-                          "partials": [{"text": "x y", "actionable": 1, "relation": rel}]})
+                          "partials": [{"text": f"x y {i}", "actionable": 1, "relation": rel}]})
     lp = tmp_path / "labels.jsonl"
     lp.write_text("\n".join(json.dumps(t) for t in turns))
     out = tmp_path / "audit.csv"
     assert export_audit(str(lp), str(out), n_per_lang=9) == 27
     rows = list(csv.DictReader(out.open(encoding="utf-8")))
-    for r in rows:
-        r["human_relation"] = r["judge_relation"]
+    assert not any("judge" in c for c in rows[0])  # annotators never see the judge
+    key = json.loads((tmp_path / "audit.csv.key.json").read_text())
+    assert key["strata_sizes"]["en/less"] == 15 and key["strata_sizes"]["en/conflict"] == 5
+    for r in rows:  # human agrees with the judge everywhere; a second annotator on 6 rows
+        r["human_relation"] = key["items"][r["item"]]["judge_relation"]
+    for r in rows[:6]:
+        r["human2_relation"] = r["human_relation"]
     with out.open("w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=list(rows[0]))
         w.writeheader()
         w.writerows(rows)
     s = score_audit(str(out))
-    assert s["accuracy"] == 1.0 and s["kappa"] == 1.0 and s["conflict_recall"] == 1.0
+    assert s["all"]["accuracy_weighted"] == 1.0 and s["all"]["conflict_recall_weighted"] == 1.0
+    assert abs(s["all"]["human_conflict_rate_weighted"] - 1 / 6) < 1e-9  # population rate, not sample rate
+    assert s["human_human"]["n"] == 6 and s["human_human"]["agreement"] == 1.0
 
 
 def _stereo_wav_bytes(sec_user=(0.0, 1.2), sec_agent=(1.4, 2.0), total=3.0):
@@ -314,3 +322,41 @@ def test_spokenwoz_real_layout_capitalised_keys_ms_and_unreliable_channel_id():
     rows, audio = S.cut_spokenwoz_turns("MUL0003", dlg, x, sr, min_s=0.5, max_s=15.0)
     assert len(rows) == 1 and rows[0]["speaker"] == "spokenwoz:MUL0003:1"
     assert float(np.abs(audio[rows[0]["id"]][0]).max()) > 0.4
+
+
+def test_openai_judge_caches_replies_and_records_model(tmp_path, monkeypatch):
+    import types
+
+    calls = []
+
+    class _Completions:
+        def create(self, model, messages, **kw):
+            calls.append(messages[0]["content"])
+            assert kw["temperature"] == 0 and kw["response_format"] == {"type": "json_object"}
+            rel = "conflict" if 'PARTIAL: "booking cancel"' in messages[0]["content"] else "less"
+            msg = types.SimpleNamespace(content=f'{{"complete": true, "relation": "{rel}"}}')
+            return types.SimpleNamespace(choices=[types.SimpleNamespace(message=msg)], model=model + "-2026",
+                                         system_fingerprint="fp_x")
+
+    class _Client:
+        chat = types.SimpleNamespace(completions=_Completions())
+
+    monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(OpenAI=_Client))
+    from jaldi.labels.real_judge import OpenAIJudge
+
+    cache = tmp_path / "cache.jsonl"
+    pairs = [("booking cancel", "booking cancel nahi karni"), ("book a table", "book a table for two")]
+    j = OpenAIJudge("gpt-x", str(cache), workers=2)
+    assert [x.relation for x in j.batch(pairs)] == ["conflict", "less"] and len(calls) == 2
+    assert j.served_models["gpt-x-2026"] == 2
+    j2 = OpenAIJudge("gpt-x", str(cache), workers=2)  # re-run: everything from the cache, no new calls
+    assert [x.relation for x in j2.batch(pairs)] == ["conflict", "less"] and len(calls) == 2
+
+
+def test_counting_judge_dry_run():
+    from jaldi.labels.real_judge import CountingJudge, judge_turns
+
+    turns = [{"final_text": "a b c", "partials": [{"text": "a"}, {"text": "a b"}, {"text": "a b"}, {"text": "a b c"}]}]
+    cj = CountingJudge()
+    judge_turns(turns, cj)
+    assert cj.n_calls == 2 and cj.prompt_chars > 0  # duplicates and the identical final are not sent

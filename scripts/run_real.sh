@@ -1,25 +1,30 @@
 #!/usr/bin/env bash
-# One-shot real-speech run on a single A100 (Colab or your own box). Needs network access to Hugging Face.
+# One-shot real-speech run on one GPU (Colab L4/A100 or your own box). Needs network access to Hugging Face.
 #
-#   export HF_TOKEN=hf_...            # read token; accept the IndicVoices terms on its HF page first
-#   export EN_ARGS="--source spokenwoz-hf"   # audio streams from HF; annotations (data.json, ~246 MB) fetched from ssz1111/SpokenWOZ-Train-Text
-#   bash scripts/run_real.sh 1500     # turns per language bucket (default 1500)
-#   SKIP_HI=1 bash scripts/run_real.sh 150   # English only, to test while IndicVoices access is pending
+#   export HF_TOKEN=hf_...                    # read token; accept the IndicVoices terms on its HF page first
+#   export EN_ARGS="--source spokenwoz-hf"    # English: SpokenWOZ audio streamed from HF
+#   export OPENAI_API_KEY=sk-...              # main judge (GPT); without it the run stops after the cost count
+#   export JUDGE_MODEL=<exact GPT model id>   # the same judge is used for every language
+#   bash scripts/run_real.sh 1500             # turns per language bucket (default 1500)
 #
-# Two virtualenvs because whisper/IndicConformer and vLLM want different transformers versions.
-# Outputs: data/real/ (wavs, manifest, partials, labels, ignored by git) and results/real/*.json (commit these).
+# Optional:
+#   SKIP_HI=1          English only (while IndicVoices access is pending)
+#   FROM=label         resume: prepare | partials | label | audit | models  (reuses files in $DATA)
+#   JUDGE2_MODEL=...   second, open judge through transformers (e.g. an HF repo id); outputs tagged _open
+#   ASR_HI=indicconformer   Hindi ASR engine for partials
+# Outputs: $DATA (wavs, manifest, partials, labels, judge cache; not in git) and $RES/*.json (commit these).
 set -euo pipefail
 N="${1:-1500}"
 DATA="${DATA:-data/real}"
 RES="${RES:-results/real}"
-: "${HF_TOKEN:?set HF_TOKEN (read token) and accept the IndicVoices terms first}"
-: "${EN_ARGS:?set EN_ARGS, e.g. --source spokenwoz --path DIR  (or --source custom-hf --dataset ... --lang en)}"
-export HF_TOKEN HUGGING_FACE_HUB_TOKEN="$HF_TOKEN"
-export TRANSFORMERS_VERBOSITY=error PYTHONWARNINGS=ignore ORT_LOG_SEVERITY_LEVEL=3  # hide library noise; real errors still print
+FROM="${FROM:-prepare}"
+export TRANSFORMERS_VERBOSITY=error PYTHONWARNINGS=ignore ORT_LOG_SEVERITY_LEVEL=3  # hide library noise
 J="python -m jaldi.cli --data-dir $DATA --results-dir $RES"
 mkdir -p "$DATA" "$RES"
+step() { case "$FROM" in prepare) return 0;; partials) [ "$1" != prepare ];; label) [[ "$1" =~ ^(label|audit|models)$ ]];;
+         audit) [[ "$1" =~ ^(audit|models)$ ]];; models) [ "$1" = models ];; *) echo "bad FROM=$FROM"; exit 1;; esac; }
 
-# uv builds the venvs (Colab has no python3-venv) and pins Python 3.11, which vLLM supports.
+# uv builds the venv (Colab has no python3-venv) and pins Python 3.11.
 pip -q install uv
 unset UV_SYSTEM_PYTHON   # Colab sets it, which makes uv install into the system Python instead of the venv
 mkenv() {  # reuse an existing venv (re-runs), else create; set -e does not cover && chains, so check each step
@@ -27,29 +32,58 @@ mkenv() {  # reuse an existing venv (re-runs), else create; set -e does not cove
   . "$1/bin/activate" || exit 1
   uv pip install --python "$1/bin/python" -q -e "$2" || exit 1
 }
-
-echo "== env A: prepare + partials"
-mkenv .venv-asr ".[gpu]"
+mkenv .venv-asr ".[gpu,judge]"
 nvidia-smi --query-gpu=name,memory.total --format=csv || true
-if [ -z "${SKIP_HI:-}" ]; then   # SKIP_HI=1 tests the English path while IndicVoices access is pending
-  $J real-prepare --source indicvoices-hi --per-lang "$N" --channel-8k ${HI_TASKS:+--tasks $HI_TASKS}
-fi
-# shellcheck disable=SC2086
-$J real-prepare $EN_ARGS --per-lang "$N" --channel-8k --append
-$J real-partials ${ASR_HI:+--asr-hi $ASR_HI}
-deactivate
 
-echo "== env B: judge + features + models + simulation"
-mkenv .venv-llm ".[gpu,labels]"
-$J real-label --judge llm --llm-model "${LLM:-Qwen/Qwen2.5-7B-Instruct}"
-$J real-audit --n 60
-# Models need speakers in train, val and test. A small smoke run (few dialogues) can miss a split by chance.
-if python -c "import json,sys; s={json.loads(l)['split'] for l in open('$DATA/manifest.jsonl')}; sys.exit(0 if {'train','val','test'}<=s else 1)"; then
-  $J features
-  $J train
-  $J simulate
-else
-  echo "== skipping features/train/simulate: manifest lacks a train/val/test split (too few speakers). M1 + audit are done; use a larger N."
+if step prepare; then
+  : "${HF_TOKEN:?set HF_TOKEN (read token) and accept the IndicVoices terms first}"
+  : "${EN_ARGS:?set EN_ARGS, e.g. --source spokenwoz-hf}"
+  export HF_TOKEN HUGGING_FACE_HUB_TOKEN="$HF_TOKEN"
+  echo "== prepare"
+  if [ -z "${SKIP_HI:-}" ]; then
+    $J real-prepare --source indicvoices-hi --per-lang "$N" --channel-8k ${HI_TASKS:+--tasks $HI_TASKS}
+    # shellcheck disable=SC2086
+    $J real-prepare $EN_ARGS --per-lang "$N" --channel-8k --append
+  else
+    # shellcheck disable=SC2086
+    $J real-prepare $EN_ARGS --per-lang "$N" --channel-8k
+  fi
+fi
+
+if step partials; then
+  echo "== partials (Whisper on growing audio prefixes)"
+  $J real-partials ${ASR_HI:+--asr-hi $ASR_HI}
+fi
+
+if step label; then
+  echo "== judge: dry run (counts calls, no API use)"
+  $J real-label --judge count
+  if [ -z "${OPENAI_API_KEY:-}" ] || [ -z "${JUDGE_MODEL:-}" ]; then
+    echo "== stopping: set OPENAI_API_KEY and JUDGE_MODEL, then re-run with FROM=label"; exit 0
+  fi
+  echo "== judge: $JUDGE_MODEL (all languages)"
+  $J real-label --judge openai --llm-model "$JUDGE_MODEL"
+  if [ -n "${JUDGE2_MODEL:-}" ]; then
+    echo "== second judge (open): $JUDGE2_MODEL"
+    $J real-label --judge hf --llm-model "$JUDGE2_MODEL" --tag open
+  fi
+fi
+
+if step audit; then
+  echo "== blind audit sheet"
+  $J real-audit --n 100
+fi
+
+if step models; then
+  # Models need speakers in train, val and test. A small smoke run (few dialogues) can miss a split by chance.
+  if python -c "import json,sys; s={json.loads(l)['split'] for l in open('$DATA/manifest.jsonl')}; sys.exit(0 if {'train','val','test'}<=s else 1)"; then
+    echo "== features / models / simulation"
+    $J features
+    $J train
+    $J simulate
+  else
+    echo "== skipping models: manifest lacks a train/val/test split (too few speakers). Use a larger N."
+  fi
 fi
 deactivate
-echo "done. Commit $RES/*.json; fill $DATA/judge_audit.csv (human_relation) and run: $J real-audit --score $DATA/judge_audit.csv"
+echo "done. Results in $RES. Label $DATA/judge_audit.csv blind, then: $J real-audit --score $DATA/judge_audit.csv"

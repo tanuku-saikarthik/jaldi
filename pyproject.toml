@@ -34,7 +34,8 @@ gpu = [
   "torchcodec",  # datasets needs it to read audio columns
   "scipy",
 ]
-labels = ["vllm"]
+judge = ["openai>=1.40"]  # main judge (API)
+labels = ["vllm"]  # optional, faster open judge; needs a vLLM build matching the local CUDA
 demo = ["gradio>=4.0"]
 dev = ["pytest>=8", "ruff>=0.5"]
 

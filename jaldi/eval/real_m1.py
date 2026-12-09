@@ -10,6 +10,7 @@ Gap CI: each language's turns are bootstrapped independently, difference of mean
 from __future__ import annotations
 
 import csv
+import json
 import random
 from collections import defaultdict
 
@@ -88,48 +89,111 @@ def real_m1(turns: list[dict], cfg: Config, base_lang: str = "en") -> dict:
     return out
 
 
-def export_audit(labels_path: str, out_csv: str, n_per_lang: int = 60, seed: int = 0) -> int:
-    """Stratified sample of judged partials for hand labelling (fill human_relation / human_complete)."""
+AUDIT_COLS = ("item", "lang", "partial", "final", "human_complete", "human_relation",
+              "human2_complete", "human2_relation", "note")
+
+
+def export_audit(labels_path: str, out_csv: str, n_per_lang: int = 100, seed: int = 0) -> int:
+    """Blind, stratified sample of judged partials for hand labelling.
+
+    The CSV the annotators see has NO judge output (avoids anchoring). The judge labels, the stratum of
+    each item and every stratum's population size go to <out_csv>.key.json, which score_audit joins back.
+    Strata = judge relation per language; 'conflict' is oversampled because it drives the flip metric,
+    so scores are re-weighted by stratum size (Horvitz-Thompson) to estimate population accuracy/recall.
+    Rows are shuffled so the annotator cannot infer the judge's label from the order.
+    """
     rng = random.Random(seed)
     turns = read_jsonl(labels_path)
-    rows = []
+    rows, key, sizes = [], {}, {}
     for lang in LANGS:
         pool = [(t, p) for t in turns if t["lang"] == lang for p in t["partials"]
                 if p["text"] != t["final_text"]]
         by_rel = defaultdict(list)
         for t, p in pool:
             by_rel[p["relation"]].append((t, p))
-        take = []
-        for rel in ("conflict", "same", "less"):  # oversample the rare, important class
+        for rel in ("conflict", "same", "less"):
             items = by_rel[rel]
+            sizes[f"{lang}/{rel}"] = len(items)
             rng.shuffle(items)
-            take += items[: n_per_lang // 3 + (n_per_lang % 3 if rel == "conflict" else 0)]
-        rows += [{"id": t["id"], "lang": lang, "partial": p["text"], "final": t["final_text"],
-                  "judge_complete": int(p["actionable"]), "judge_relation": p["relation"],
-                  "human_complete": "", "human_relation": ""} for t, p in take]
+            for t, p in items[: n_per_lang // 3 + (n_per_lang % 3 if rel == "conflict" else 0)]:
+                rows.append({"lang": lang, "partial": p["text"], "final": t["final_text"]})
+                key[len(rows) - 1] = {"turn": t["id"], "judge_relation": rel,
+                                      "judge_complete": int(p["actionable"])}
+    order = list(range(len(rows)))
+    rng.shuffle(order)
+    out_rows, out_key = [], {}
+    for new_i, old_i in enumerate(order):
+        item = f"a{new_i:04d}"
+        out_rows.append({"item": item, **rows[old_i], **{c: "" for c in AUDIT_COLS[4:]}})
+        out_key[item] = {**key[old_i], "lang": rows[old_i]["lang"]}
     with open(out_csv, "w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=list(rows[0]) if rows else ["id"])
+        w = csv.DictWriter(f, fieldnames=list(AUDIT_COLS))
         w.writeheader()
-        w.writerows(rows)
-    return len(rows)
+        w.writerows(out_rows)
+    with open(str(out_csv) + ".key.json", "w", encoding="utf-8") as f:
+        json.dump({"labels": str(labels_path), "strata_sizes": sizes, "items": out_key}, f, indent=1)
+    return len(out_rows)
+
+
+def _weighted(rows: list[dict], sizes: dict, pred) -> float | None:
+    """Population estimate of P(pred) from a stratified sample: each stratum weighted by its size."""
+    tot, num = 0.0, 0.0
+    by = defaultdict(list)
+    for r in rows:
+        by[f"{r['lang']}/{r['judge_relation']}"].append(r)
+    for st, rs in by.items():
+        n_pop = sizes.get(st, 0)
+        tot += n_pop
+        num += n_pop * float(np.mean([pred(r) for r in rs]))
+    return num / tot if tot else None
+
+
+def _scores(rows: list[dict], sizes: dict) -> dict:
+    from sklearn.metrics import cohen_kappa_score  # noqa: PLC0415
+
+    j = [r["judge_relation"] for r in rows]
+    h = [r["human_relation"] for r in rows]
+    tp_w = _weighted(rows, sizes, lambda r: r["judge_relation"] == "conflict" and r["human_relation"] == "conflict")
+    hc_w = _weighted(rows, sizes, lambda r: r["human_relation"] == "conflict")
+    jc = [r for r in rows if r["judge_relation"] == "conflict"]
+    return {
+        "n": len(rows),
+        "accuracy_sample": float(np.mean([a == b for a, b in zip(j, h, strict=True)])),
+        "accuracy_weighted": _weighted(rows, sizes, lambda r: r["judge_relation"] == r["human_relation"]),
+        "kappa_sample": float(cohen_kappa_score(j, h)) if len(set(j) | set(h)) > 1 else None,
+        "conflict_precision": float(np.mean([r["human_relation"] == "conflict" for r in jc])) if jc else None,
+        "conflict_recall_weighted": (tp_w / hc_w) if hc_w else None,
+        "human_conflict_rate_weighted": hc_w,
+        "confusion_judge_x_human": {f"{a}->{b}": int(sum(x == a and y == b for x, y in zip(j, h, strict=True)))
+                                    for a in ("same", "less", "conflict") for b in ("same", "less", "conflict")},
+    }
 
 
 def score_audit(csv_path: str) -> dict:
+    """Judge vs human per language (weighted by stratum size), plus human-human agreement if a second
+    annotator filled human2_relation on some rows."""
     from sklearn.metrics import cohen_kappa_score  # noqa: PLC0415
 
+    with open(str(csv_path) + ".key.json", encoding="utf-8") as f:
+        key = json.load(f)
     with open(csv_path, encoding="utf-8") as f:
-        rows = [r for r in csv.DictReader(f) if r["human_relation"].strip()]
+        raw = list(csv.DictReader(f))
+    rows = []
+    for r in raw:
+        h = r.get("human_relation", "").strip().lower()
+        if h not in ("same", "less", "conflict"):
+            continue
+        k = key["items"][r["item"]]
+        rows.append({**k, "human_relation": h, "human2_relation": r.get("human2_relation", "").strip().lower()})
     if not rows:
         return {"n_labelled": 0}
-    j = [r["judge_relation"] for r in rows]
-    h = [r["human_relation"].strip().lower() for r in rows]
-    tp = sum(a == "conflict" and b == "conflict" for a, b in zip(j, h, strict=True))
-    out = {"n_labelled": len(rows), "accuracy": float(np.mean([a == b for a, b in zip(j, h, strict=True)])),
-           "kappa": float(cohen_kappa_score(j, h)),
-           "conflict_precision": tp / max(1, j.count("conflict")),
-           "conflict_recall": tp / max(1, h.count("conflict"))}
-    for lang in LANGS:
-        sub = [(a, b) for r, a, b in zip(rows, j, h, strict=True) if r["lang"] == lang]
-        if sub:
-            out[f"accuracy_{lang}"] = float(np.mean([a == b for a, b in sub]))
+    out = {"n_labelled": len(rows), "all": _scores(rows, key["strata_sizes"]),
+           "by_lang": {lg: _scores([r for r in rows if r["lang"] == lg], key["strata_sizes"])
+                       for lg in LANGS if any(r["lang"] == lg for r in rows)}}
+    pair = [(r["human_relation"], r["human2_relation"]) for r in rows
+            if r["human2_relation"] in ("same", "less", "conflict")]
+    if pair:
+        a, b = zip(*pair, strict=True)
+        out["human_human"] = {"n": len(pair), "agreement": float(np.mean([x == y for x, y in pair])),
+                              "kappa": float(cohen_kappa_score(a, b)) if len(set(a) | set(b)) > 1 else None}
     return out

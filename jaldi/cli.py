@@ -233,17 +233,49 @@ def cmd_real_partials(cfg: Config, args) -> None:
           f"{r['final_partial_equals_full_clip']:.1%} (needs >= 80%)")
 
 
+def _judge(args, cfg: Config):
+    from .labels import real_judge as RJ
+
+    if args.judge == "openai":
+        if not args.llm_model:
+            raise SystemExit("--judge openai needs --llm-model, e.g. the exact GPT model id your key can use")
+        return RJ.OpenAIJudge(args.llm_model, str(cfg.data / "judge_cache_openai.jsonl"), args.workers)
+    if args.judge == "hf":
+        return RJ.HFJudge(args.llm_model or "Qwen/Qwen2.5-7B-Instruct")
+    if args.judge == "vllm":
+        return RJ.LLMJudge(args.llm_model or "Qwen/Qwen2.5-7B-Instruct")
+    if args.judge == "count":
+        return RJ.CountingJudge()
+    return RJ.LexicalJudge()
+
+
+def _tagged(name: str, tag: str | None) -> str:
+    stem, ext = name.rsplit(".", 1)
+    return f"{stem}_{tag}.{ext}" if tag else name
+
+
 def cmd_real_label(cfg: Config, args) -> None:
     from .eval.real_m1 import real_m1
-    from .labels.real_judge import LexicalJudge, LLMJudge, build_real_labels
+    from .labels.real_judge import build_real_labels
 
-    judge = LLMJudge(args.llm_model) if args.judge == "llm" else LexicalJudge()
+    judge = _judge(args, cfg)
+    labels = cfg.data / _tagged("labels.jsonl", None if args.judge == "count" else args.tag)
+    if args.judge == "count":
+        labels = cfg.data / "labels_dryrun.jsonl"
     meta = build_real_labels(str(cfg.data / "manifest.jsonl"), str(cfg.data / "partials.jsonl"),
-                             str(cfg.data / "labels.jsonl"), judge, args.max_wer)
-    write_json(cfg.results / "labels_meta.json", {**meta, "mode": "audio_real"})
+                             str(labels), judge, args.max_wer)
+    if args.judge == "count":
+        r = {"judge_calls": judge.n_calls, "prompt_chars": judge.prompt_chars,
+             "approx_input_tokens": judge.prompt_chars // 4, "approx_output_tokens": judge.n_calls * 20,
+             "turns": meta["n_turns"]}
+        write_json(cfg.results / "judge_dryrun.json", r)
+        print(json.dumps(r, indent=1))
+        return
+    write_json(cfg.results / _tagged("labels_meta.json", args.tag), {**meta, "mode": "audio_real"})
     print(json.dumps(meta, indent=1, ensure_ascii=False))
-    m1 = real_m1(read_jsonl(cfg.data / "labels.jsonl"), cfg)
-    write_json(cfg.results / "m1_real.json", m1)
+    m1 = real_m1(read_jsonl(labels), cfg)
+    m1["judge"] = {"kind": meta["judge"], "model": meta["judge_model"]}
+    write_json(cfg.results / _tagged("m1_real.json", args.tag), m1)
     for lang, v in m1["by_lang"].items():
         print(f"{lang}: n={v['n_turns']} flip={v['meaning_flip_rate'][0]:.3f} "
               f"late<=2w={v['late_flip_rate_last2_words'][0]:.3f}")
@@ -256,12 +288,14 @@ def cmd_real_audit(cfg: Config, args) -> None:
 
     if args.score:
         r = score_audit(args.score)
-        write_json(cfg.results / "judge_audit.json", r)
+        write_json(cfg.results / _tagged("judge_audit.json", args.tag), r)
         print(json.dumps(r, indent=1))
     else:
-        out = args.out or str(cfg.data / "judge_audit.csv")
-        print(f"wrote {export_audit(str(cfg.data / 'labels.jsonl'), out, args.n)} rows to {out}; "
-              "fill human_relation (same|less|conflict) then run again with --score FILE")
+        out = args.out or str(cfg.data / _tagged("judge_audit.csv", args.tag))
+        n = export_audit(str(cfg.data / _tagged("labels.jsonl", args.tag)), out, args.n)
+        print(f"wrote {n} rows to {out} (blind: no judge labels; the key is in {out}.key.json, do not open it "
+              "before labelling). Fill human_relation (same|less|conflict) and human_complete (1|0), "
+              "then run again with --score FILE")
 
 
 def cmd_all(cfg: Config, args) -> None:
@@ -323,11 +357,15 @@ def main(argv=None) -> None:
     p.add_argument("--no-turn-detector", action="store_true")
     p.add_argument("--limit", type=int, default=None)
     p = sub.add_parser("real-label")
-    p.add_argument("--judge", choices=["lexical", "llm"], default="llm")
-    p.add_argument("--llm-model", default="Qwen/Qwen2.5-7B-Instruct")
+    p.add_argument("--judge", choices=["openai", "hf", "vllm", "lexical", "count"], default="openai",
+                   help="count = dry run: number of judge calls and approx tokens, no API use")
+    p.add_argument("--llm-model", default=None, help="openai: exact model id (required); hf/vllm: HF repo id")
+    p.add_argument("--tag", default=None, help="suffix for outputs, e.g. 'open' for a second judge")
+    p.add_argument("--workers", type=int, default=8, help="parallel API requests (openai)")
     p.add_argument("--max-wer", type=float, default=0.6)
     p = sub.add_parser("real-audit")
-    p.add_argument("--n", type=int, default=60, help="rows per language to export")
+    p.add_argument("--tag", default=None, help="which judge's labels to audit (matches real-label --tag)")
+    p.add_argument("--n", type=int, default=100, help="rows per language to export")
     p.add_argument("--out", default=None)
     p.add_argument("--score", default=None, help="score a hand-labelled audit csv")
     p = sub.add_parser("all", help="CPU smoke run: template corpus + simulated partials + rule labels")

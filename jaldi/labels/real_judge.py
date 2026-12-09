@@ -8,7 +8,8 @@ For every partial P of a turn with final transcript F the judge answers two ques
 
 L2 label = (relation == same). "actionable" = complete, "contradicts" = (relation == conflict), so the
 existing meaning-flip metric ("looked actionable, then turned out wrong") carries over unchanged.
-Two judges: a lexical one (CPU, cue lists, smoke tests) and an LLM one (vLLM, the paper's labels).
+Judges: lexical (CPU cue lists, smoke tests); openai (API, the paper's main judge: one model for all languages);
+hf (open model through transformers, the reproducible second judge); vllm (same as hf, faster, optional).
 """
 
 from __future__ import annotations
@@ -98,8 +99,117 @@ def parse_judgement(text: str) -> Judgement | None:
     return None
 
 
+def _messages(p: str, f: str) -> list[dict]:
+    return [{"role": "user", "content": PROMPT % (p.replace('"', "'"), f.replace('"', "'"))}]
+
+
+class OpenAIJudge:
+    """Chat Completions judge. temperature 0 + seed, JSON mode, every raw reply cached on disk.
+
+    The cache (JSONL keyed by model, partial, final) means a re-run never pays twice and the paper can
+    release the exact replies. The served model id and system_fingerprint are recorded for reproducibility.
+    """
+
+    kind = "openai"
+
+    def __init__(self, model: str, cache_path: str | None = None, workers: int = 8, max_retries: int = 6):
+        from openai import OpenAI  # noqa: PLC0415
+
+        self.model, self.workers, self.max_retries = model, workers, max_retries
+        self.client = OpenAI()
+        self.parse_failures, self.served_models, self.fingerprints = 0, Counter(), Counter()
+        self.cache_path, self.cache = cache_path, {}
+        if cache_path:
+            from pathlib import Path  # noqa: PLC0415
+
+            if Path(cache_path).exists():
+                for r in read_jsonl(cache_path):
+                    self.cache[(r["model"], r["partial"], r["final"])] = r
+
+    def _call(self, p: str, f: str) -> dict:
+        import time  # noqa: PLC0415
+
+        for attempt in range(self.max_retries):
+            try:
+                r = self.client.chat.completions.create(
+                    model=self.model, messages=_messages(p, f), temperature=0, seed=0, max_tokens=40,
+                    response_format={"type": "json_object"})
+                return {"model": self.model, "partial": p, "final": f, "reply": r.choices[0].message.content,
+                        "served_model": r.model, "fingerprint": getattr(r, "system_fingerprint", None)}
+            except Exception as e:  # rate limits / transient network errors: back off and retry
+                if attempt == self.max_retries - 1:
+                    raise
+                print(f"[judge] retry {attempt + 1} after {type(e).__name__}: {str(e)[:120]}", flush=True)
+                time.sleep(min(60, 2 ** attempt * 2))
+        raise RuntimeError("unreachable")
+
+    def batch(self, pairs: list[tuple[str, str]]) -> list[Judgement]:
+        from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
+
+        todo = [(p, f) for p, f in pairs if (self.model, p, f) not in self.cache]
+        print(f"[judge] {len(pairs)} pairs, {len(pairs) - len(todo)} cached, {len(todo)} API calls", flush=True)
+        if todo:
+            with ThreadPoolExecutor(self.workers) as ex:
+                for k, r in enumerate(ex.map(lambda pf: self._call(*pf), todo), 1):
+                    self.cache[(self.model, r["partial"], r["final"])] = r
+                    if self.cache_path:
+                        with open(self.cache_path, "a", encoding="utf-8") as fh:
+                            fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+                    if k % 200 == 0 or k == len(todo):
+                        print(f"[judge] {k}/{len(todo)}", flush=True)
+        res = []
+        for p, f in pairs:
+            r = self.cache[(self.model, p, f)]
+            self.served_models[r.get("served_model")] += 1
+            self.fingerprints[r.get("fingerprint")] += 1
+            j = parse_judgement(r["reply"])
+            if j is None:
+                self.parse_failures += 1
+                j = Judgement(False, "less")
+            res.append(j)
+        return res
+
+
+class HFJudge:
+    """Open model through plain transformers (no vLLM): greedy, batched, left padding."""
+
+    kind = "hf"
+
+    def __init__(self, model: str, batch_size: int = 16):
+        import torch  # noqa: PLC0415
+        from transformers import AutoModelForCausalLM, AutoTokenizer  # noqa: PLC0415
+
+        self.model, self.bs, self.parse_failures = model, batch_size, 0
+        self.tok = AutoTokenizer.from_pretrained(model, padding_side="left")
+        if self.tok.pad_token is None:
+            self.tok.pad_token = self.tok.eos_token
+        self.lm = AutoModelForCausalLM.from_pretrained(model, dtype=torch.bfloat16, device_map="cuda").eval()
+        self.torch = torch
+
+    def batch(self, pairs: list[tuple[str, str]]) -> list[Judgement]:
+        res = []
+        for s in range(0, len(pairs), self.bs):
+            chunk = pairs[s:s + self.bs]
+            texts = [self.tok.apply_chat_template(_messages(p, f), tokenize=False, add_generation_prompt=True)
+                     for p, f in chunk]
+            enc = self.tok(texts, return_tensors="pt", padding=True).to("cuda")
+            with self.torch.no_grad():
+                out = self.lm.generate(**enc, max_new_tokens=40, do_sample=False, pad_token_id=self.tok.pad_token_id)
+            for o in self.tok.batch_decode(out[:, enc["input_ids"].shape[1]:], skip_special_tokens=True):
+                j = parse_judgement(o)
+                if j is None:
+                    self.parse_failures += 1
+                    j = Judgement(False, "less")
+                res.append(j)
+            if (s // self.bs) % 20 == 0:
+                print(f"[judge] {min(s + self.bs, len(pairs))}/{len(pairs)}", flush=True)
+        return res
+
+
 class LLMJudge:
-    kind = "llm"
+    """vLLM variant of HFJudge (optional; needs a vLLM build matching the local CUDA)."""
+
+    kind = "vllm"
 
     def __init__(self, model: str = "Qwen/Qwen2.5-7B-Instruct", max_model_len: int = 4096):
         from vllm import LLM, SamplingParams  # noqa: PLC0415
@@ -110,8 +220,7 @@ class LLMJudge:
         self.parse_failures = 0
 
     def batch(self, pairs: list[tuple[str, str]]) -> list[Judgement]:
-        msgs = [[{"role": "user", "content": PROMPT % (p.replace('"', "'"), f.replace('"', "'"))}]
-                for p, f in pairs]
+        msgs = [_messages(p, f) for p, f in pairs]
         outs = self.llm.chat(msgs, self.sp, use_tqdm=True)
         res = []
         for o in outs:
@@ -121,6 +230,20 @@ class LLMJudge:
                 j = Judgement(False, "less")  # conservative: never "same", never counted as a flip
             res.append(j)
         return res
+
+
+class CountingJudge:
+    """Dry run: counts the distinct pairs a real judge would be sent, answers 'less' without any call."""
+
+    kind = "count"
+
+    def __init__(self):
+        self.n_calls, self.prompt_chars = 0, 0
+
+    def batch(self, pairs: list[tuple[str, str]]) -> list[Judgement]:
+        self.n_calls += len(pairs)
+        self.prompt_chars += sum(len(PROMPT % (p, f)) for p, f in pairs)
+        return [Judgement(False, "less")] * len(pairs)
 
 
 def judge_turns(turns: list[dict], judge) -> dict[tuple[str, str], Judgement]:
@@ -193,4 +316,6 @@ def build_real_labels(manifest_path: str, partials_path: str, out_path: str, jud
     return {"judge": getattr(judge, "kind", "?"), "judge_model": getattr(judge, "model", None),
             "n_turns": len(out), "by_lang": dict(by_lang), "dropped": dict(dropped),
             "judge_parse_failures": getattr(judge, "parse_failures", 0),
+            "judge_served_models": dict(getattr(judge, "served_models", {})) or None,
+            "judge_fingerprints": dict(getattr(judge, "fingerprints", {})) or None,
             "relation_counts": dict(Counter(p["relation"] for o in out for p in o["partials"]))}

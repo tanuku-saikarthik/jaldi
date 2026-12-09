@@ -75,3 +75,13 @@ scenario-schema labeller with an open-domain judge.
 2. `jaldi report` → README switches from "Smoke run" automatically (mode=audio).
 3. Record the human mini test set and report it separately.
 4. Per-language τ; feature-group ablation on real audio (prosody and turn-detector features are NaN in the smoke run).
+
+### 2026-12-09 — first real Colab run (English smoke, 150 turns)
+- SpokenWOZ layout verified (log[i].words: Word/BeginTime/EndTime in ms; ChannelId unreliable; user = even turns).
+- Partials: 150 turns, 21.8 partials/turn, final partial == full-clip transcript 100% (gate PASS).
+- Judge step failed: unpinned vLLM resolved to an old build needing libcudart.so.12. Decision: main judge = one GPT
+  model for all languages via API (cached replies, model id + fingerprint logged); second judge = open model via
+  transformers (`--tag open`). vLLM kept optional.
+- Audit made blind (judge labels in a separate key file), 100 rows/language, stratum-weighted scores, optional
+  second annotator column (human2_relation) for human-human kappa.
+- Known: 8 dialogues -> all in train split; models step is skipped for small runs.
