@@ -8,9 +8,9 @@ from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
 import sys
 from collections import Counter
+from pathlib import Path
 
 from .config import Config
 from .io import read_json, read_jsonl, write_json, write_jsonl
