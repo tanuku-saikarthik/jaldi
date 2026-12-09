@@ -203,6 +203,32 @@ def _log_turns(dialogue: dict) -> list[dict]:
     return list(log)
 
 
+def describe_dialogue(dlg) -> str:
+    """Compact structural dump of one annotation entry, for debugging unknown layouts."""
+    def short(v, n=160):
+        t = repr(v)
+        return t if len(t) <= n else t[:n] + "..."
+    if not isinstance(dlg, dict):
+        return f"entry is {type(dlg).__name__}: {short(dlg)}"
+    out = [f"top-level keys: {list(dlg)[:20]}"]
+    log = dlg.get("log")
+    out.append(f"log type: {type(log).__name__}, len={len(log) if log is not None else None}")
+    turns = _log_turns(dlg) if log is not None else []
+    for i, t in enumerate(turns[:2]):
+        if isinstance(t, dict):
+            out.append(f"log[{i}] keys: {list(t)[:20]}")
+            ws = t.get("words")
+            out.append(f"log[{i}].words type: {type(ws).__name__}, len={len(ws) if ws is not None else None}")
+            if ws:
+                out.append(f"log[{i}].words[0]: {short(ws[0])}")
+            for k in ("text", "metadata", "turn_id", "speaker"):
+                if k in t:
+                    out.append(f"log[{i}][{k!r}]: {short(t[k])}")
+        else:
+            out.append(f"log[{i}] is {type(t).__name__}: {short(t)}")
+    return "\n".join("[spokenwoz][debug] " + ln for ln in out)
+
+
 def spokenwoz_turns(dialogue: dict, user_channel: int | None = None, gap_ms: float = 700.0) -> list[dict]:
     """Split one SpokenWOZ dialogue json into user turns from per-word timestamps.
 
@@ -316,6 +342,14 @@ def prepare_spokenwoz_rows(rows_iter, ann: dict, out_dir: str, per_lang: int = 1
             continue
         x, sr = decode_audio_multi(r[audio_col])
         rr, aa = cut_spokenwoz_turns(did, ann[did], x, sr, min_s, max_s)
+        if len(seen) == 1:
+            print(f"[spokenwoz][debug] first dialogue {did}: audio shape={getattr(x, 'shape', None)} sr={sr}; "
+                  f"user turns found={len(spokenwoz_turns(ann[did]))}, kept={len(rr)}", flush=True)
+        if len(seen) == 3 and not rows:
+            print(describe_dialogue(ann[did]), flush=True)
+        if len(seen) >= 30 and not rows:
+            raise SystemExit("[spokenwoz] 30 dialogues, 0 usable turns: annotation layout differs from the parser. "
+                             "Paste the [spokenwoz][debug] lines above to the developer.")
         keep = rr[: max(0, per_lang - len(rows))]
         rows += keep
         audio.update({q["id"]: aa[q["id"]] for q in keep})
