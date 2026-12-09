@@ -15,6 +15,7 @@ RES="${RES:-results/real}"
 : "${HF_TOKEN:?set HF_TOKEN (read token) and accept the IndicVoices terms first}"
 : "${EN_ARGS:?set EN_ARGS, e.g. --source spokenwoz --path DIR  (or --source custom-hf --dataset ... --lang en)}"
 export HF_TOKEN HUGGING_FACE_HUB_TOKEN="$HF_TOKEN"
+export TRANSFORMERS_VERBOSITY=error PYTHONWARNINGS=ignore ORT_LOG_SEVERITY_LEVEL=3  # hide library noise; real errors still print
 J="python -m jaldi.cli --data-dir $DATA --results-dir $RES"
 mkdir -p "$DATA" "$RES"
 

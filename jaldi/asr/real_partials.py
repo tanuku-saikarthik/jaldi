@@ -49,7 +49,14 @@ def real_partials(manifest_path: str, wav_dir: str, out_path: str, cfg: Config, 
 
         td = TurnDetector()
     records, skipped = [], 0
-    for r in rows:
+    import time  # noqa: PLC0415
+
+    t0 = time.time()
+    for k, r in enumerate(rows, 1):
+        if k == 1 or k % 10 == 0 or k == len(rows):
+            el = time.time() - t0
+            eta = el / max(k - 1, 1) * (len(rows) - k + 1) if k > 1 else 0
+            print(f"[partials] turn {k}/{len(rows)}  elapsed {el / 60:.1f} min  eta {eta / 60:.1f} min", flush=True)
         wav, sr = sf.read(Path(wav_dir) / r["wav"], dtype="float32")
         assert sr == SR
         name = asr_by_lang[r["lang"]]
