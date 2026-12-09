@@ -77,12 +77,16 @@ def real_partials(manifest_path: str, wav_dir: str, out_path: str, cfg: Config, 
 
 # ---- condition A: oracle partials (no ASR) and condition B: stable partials (ASR minus the last word) ----
 
-def oracle_from_words(timed: list[tuple[str, float, float]], eot_ms: float, step_ms: int) -> list[dict]:
+def oracle_from_words(timed: list[tuple[str, float, float]], eot_ms: float, step_ms: int,
+                      wav: np.ndarray | None = None) -> list[dict]:
     """Partial at time t = the reference words whose end time is <= t. Same time grid as the ASR partials.
 
     The last partial (at end of turn) always holds every word. Partials before the first finished word
-    are skipped, as the ASR condition skips prefixes with too little speech.
+    are skipped, as the ASR condition skips prefixes with too little speech. With `wav`, each partial also
+    gets the acoustic fields the pause / silence baselines read (from the audio prefix only).
     """
+    from ..audio.prosody import silence_and_speech_ms  # noqa: PLC0415
+
     out, prev = [], None
     times = list(np.arange(step_ms, eot_ms, step_ms)) + [eot_ms]
     for t in times:
@@ -90,7 +94,11 @@ def oracle_from_words(timed: list[tuple[str, float, float]], eot_ms: float, step
         if not words:
             continue
         text = " ".join(words)
-        out.append({"t_ms": float(t), "text": text, "changed": text != prev})
+        p = {"t_ms": float(t), "text": text, "changed": text != prev}
+        if wav is not None:
+            sil, sp = silence_and_speech_ms(wav[: int(t / 1000 * SR)], SR)
+            p.update({"silence_ms": sil, "speech_ms": sp})
+        out.append(p)
         prev = text
     return out
 
@@ -147,7 +155,7 @@ def oracle_partials(manifest_path: str, wav_dir: str, out_path: str, cfg: Config
         interp += info["interpolated"]
         se = speech_end_ms(wav)
         eot = max(se, timed[-1][2]) + cfg.endpoint_delay_ms
-        parts = oracle_from_words(timed, eot, cfg.partial_step_ms)
+        parts = oracle_from_words(timed, eot, cfg.partial_step_ms, pad_to(wav, eot))
         recs.append({"id": r["id"], "mode": "oracle", "asr": "none", "eot_ms": eot, "speech_end_ms": se,
                      "final_text": r["text"], "full_clip_text": r["text"], "partials": parts,
                      "word_times": [[w, a, b] for w, a, b in timed], "align_score": info["score"]})

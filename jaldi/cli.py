@@ -356,7 +356,10 @@ def _m1(cfg: Config, labels, tag, judge_info) -> None:
               f"linguistic(prefix)={c['prefix']['flip_rate'][0]:.3f}  "
               f"asr last-word={c['last_word']['flip_rate'][0]:.3f}  asr revised={c['revised']['flip_rate'][0]:.3f}  "
               f"| late<=2w linguistic={c['prefix']['late_flip_rate_last2_words'][0]:.3f}  "
-              f"conflict partials by cause={v['conflict_partials_by_cause']}")
+              f"conflict partials by cause={v['conflict_partials_by_cause']}  "
+              f"headroom median={v['l2_headroom_ms_median']:.0f} ms, mean share of turn="
+              f"{v['l2_headroom_frac'][0]:.2f} [{v['l2_headroom_frac'][1]:.2f}, {v['l2_headroom_frac'][2]:.2f}], "
+              f"mean turn={v['mean_turn_ms']:.0f} ms")
     for lang, g in m1["gap_vs_base"].items():
         x = g["late_flip_2_prefix"]
         print(f"gap {lang}-en (late<=2w, linguistic): {x[0]:+.3f} CI [{x[1]:+.3f}, {x[2]:+.3f}]")

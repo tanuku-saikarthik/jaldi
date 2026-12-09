@@ -485,6 +485,10 @@ def test_oracle_partials_are_word_prefixes_and_end_complete():
     assert all(prefix_status(p["text"], final) == "prefix" for p in parts)
     at_1600 = next(p for p in parts if p["t_ms"] == 1600)
     assert at_1600["text"] == "mujhe kal ki booking cancel"  # 'nahi' still being spoken -> not yet in
+    wav = np.zeros(int(2.6 * SR), np.float32)
+    wav[: int(2.1 * SR)] = 0.3 * np.sin(np.arange(int(2.1 * SR)) * 0.05)
+    with_audio = oracle_from_words(timed, 2600, 200, wav)
+    assert all("silence_ms" in p for p in with_audio) and with_audio[-1]["silence_ms"] >= 400
 
 
 def test_stable_partials_drop_the_last_word_except_at_end(tmp_path):

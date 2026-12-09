@@ -104,6 +104,12 @@ def real_m1(turns: list[dict], cfg: Config, base_lang: str = "en") -> dict:
             "late_flip_rate_last1_word": mean_ci(l1, cfg.bootstrap, cfg.seed),
             "late_flip_rate_last2_words": mean_ci(l2, cfg.bootstrap, cfg.seed),
             "l2_headroom_ms_median": float(np.median([oracle_headroom(t, "l2") for t in ts])),
+            # share of the turn (first partial -> end of turn) during which the meaning is already final
+            "l2_headroom_frac_median": float(np.median([
+                oracle_headroom(t, "l2") / max(1.0, t["eot_ms"] - t["partials"][0]["t_ms"]) for t in ts])),
+            "l2_headroom_frac": mean_ci([oracle_headroom(t, "l2") / max(1.0, t["eot_ms"] - t["partials"][0]["t_ms"])
+                                         for t in ts], cfg.bootstrap, cfg.seed),
+            "mean_turn_ms": float(np.mean([t["eot_ms"] for t in ts])),
             "relation_share": {r: rel.count(r) / len(rel) for r in ("same", "less", "conflict")},
             "by_cause": by_cause,
             "conflict_partials_by_cause": {c: conf.count(c) for c in CAUSES},
