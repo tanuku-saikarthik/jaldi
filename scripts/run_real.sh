@@ -20,7 +20,8 @@ mkdir -p "$DATA" "$RES"
 
 # uv builds the venvs (Colab has no python3-venv) and pins Python 3.11, which vLLM supports.
 pip -q install uv
-mkenv() { uv venv --python 3.11 "$1" && . "$1/bin/activate" && uv pip install -q -e "$2"; }
+unset UV_SYSTEM_PYTHON   # Colab sets it, which makes uv install into the system Python instead of the venv
+mkenv() { uv venv --python 3.11 "$1" && . "$1/bin/activate" && uv pip install --python "$1/bin/python" -q -e "$2"; }
 
 echo "== env A: prepare + partials"
 mkenv .venv-asr ".[gpu]"
