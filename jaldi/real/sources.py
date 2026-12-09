@@ -111,7 +111,16 @@ def prepare_hf(preset: str, out_dir: str, per_lang: int, seed: int = 13, min_s: 
     spec = {**PRESETS.get(preset, {}), **(override or {})}
     if isinstance(spec.get("text"), str):
         spec["text"] = [spec["text"]]
-    ds = load_dataset(spec["dataset"], spec.get("config"), split=spec["split"], streaming=True)
+    try:
+        ds = load_dataset(spec["dataset"], spec.get("config"), split=spec["split"], streaming=True)
+    except Exception as e:  # noqa: BLE001
+        if "gated" in str(e).lower():
+            raise SystemExit(
+                f"{spec['dataset']} is gated for this Hugging Face account. Open "
+                f"https://huggingface.co/datasets/{spec['dataset']} while logged in as the owner of HF_TOKEN, "
+                "accept the terms (or wait for approval), then re-run. Fine-grained tokens must allow "
+                "'public gated repos you can access'.") from e
+        raise
     ds = ds.cast_column(spec["audio"], Audio(decode=False))
     rng = random.Random(seed)
     per_speaker: Counter = Counter()
