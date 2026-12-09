@@ -286,10 +286,14 @@ def load_spokenwoz_annotations(path: str) -> dict:
     if str(path).startswith("hf:"):  # e.g. hf:ssz1111/SpokenWOZ-Train-Text -> its data.json (~246 MB)
         from huggingface_hub import hf_hub_download  # noqa: PLC0415
 
+        print(f"[spokenwoz] downloading annotations {str(path)[3:]}/data.json (~246 MB, cached after first run)", flush=True)
         path = hf_hub_download(str(path)[3:], "data.json", repo_type="dataset")
+        print(f"[spokenwoz] annotations downloaded: {path}", flush=True)
     p = Path(path)
     jf = p if p.is_file() else (p / "data.json" if (p / "data.json").exists() else next(p.glob("*.json")))
+    print("[spokenwoz] parsing annotation JSON (can take 1-3 min, uses a few GB RAM)", flush=True)
     data = json.loads(jf.read_text(encoding="utf-8"))
+    print(f"[spokenwoz] annotations ready: {len(data)} entries", flush=True)
     if isinstance(data, list):  # tolerate [{"dialogue_id"|"id": ..., ...}]
         data = {d.get("dialogue_id", d.get("id")): d for d in data}
     return data
@@ -301,6 +305,7 @@ def prepare_spokenwoz_rows(rows_iter, ann: dict, out_dir: str, per_lang: int = 1
                            extra: dict | None = None) -> dict:
     """Join dialogue audio rows (key = '<dir>/<dialogue id>') with the official annotations by id."""
     rows, audio, seen, no_ann = [], {}, set(), 0
+    print("[spokenwoz] streaming dialogue audio (first shard can take a few minutes)", flush=True)
     for r in rows_iter:
         did = str(r[key_col]).split("/")[-1].removesuffix(".wav")
         if did in seen:
@@ -314,6 +319,8 @@ def prepare_spokenwoz_rows(rows_iter, ann: dict, out_dir: str, per_lang: int = 1
         keep = rr[: max(0, per_lang - len(rows))]
         rows += keep
         audio.update({q["id"]: aa[q["id"]] for q in keep})
+        if len(seen) % 5 == 0 or len(rows) >= per_lang:
+            print(f"[spokenwoz] dialogues={len(seen)} turns={len(rows)}/{per_lang} no_annotation={no_ann}", flush=True)
         if len(rows) >= per_lang:
             break
     man = finalize(rows, Path(out_dir) / "wav", audio, channel_8k, seed)
